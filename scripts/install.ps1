@@ -88,6 +88,7 @@ $UserImages = if ($env:POKEMON_RPG_STUDIO_IMAGES) { $env:POKEMON_RPG_STUDIO_IMAG
 $Defaults = Join-Path $InstallDir 'DefaultData'
 if (Test-Path $Defaults) {
     New-Item -ItemType Directory -Force -Path $UserData | Out-Null
+    # Files absent from the package are left alone; only supplied defaults are copied.
     foreach ($f in 'pokemon.json', 'moves.json', 'abilities.json', 'type_chart.json') {
         $src = Join-Path $Defaults $f
         $dst = Join-Path $UserData $f
@@ -96,10 +97,6 @@ if (Test-Path $Defaults) {
                 Copy-Item -Force -LiteralPath $src -Destination $dst
                 Write-Host "  data: $f -> $UserData"
             }
-        } elseif ($f -eq 'type_chart.json' -and -not $KeepData -and (Test-Path $dst)) {
-            # Not shipped: the application writes its built-in (up to date) chart on the next start.
-            Remove-Item -Force -LiteralPath $dst
-            Write-Host "  data: type_chart.json reset (rewritten from the application's chart on next start)"
         }
     }
     # Stamp of the data now in the folder, so the application doesn't copy everything again (and keeps the files with -KeepData).
@@ -111,8 +108,10 @@ if (Test-Path $Defaults) {
         $sprites = Get-ChildItem -File -LiteralPath $srcImages
         $copied = 0
         foreach ($s in $sprites) {
-            $dst = Join-Path $UserImages $s.Name
-            if (-not $KeepData -or -not (Test-Path $dst)) { Copy-Item -Force -LiteralPath $s.FullName -Destination $dst; $copied++ }
+            $spritePath = $s.FullName
+            $spriteName = $s.Name
+            $dst = Join-Path $UserImages $spriteName
+            if (-not $KeepData -or -not (Test-Path $dst)) { Copy-Item -Force -LiteralPath $spritePath -Destination $dst; $copied++ }
         }
         if ($copied -gt 0) { Write-Host "  data: $copied sprites -> $UserImages" }
     }
@@ -125,12 +124,14 @@ $installedScript = Join-Path $InstallDir 'install.ps1'
 if (Test-Path $installedScript) { Remove-Item -Force -LiteralPath $installedScript }
 
 $exe = Join-Path $InstallDir "$AppName.exe"
+$icon = Join-Path $InstallDir 'app-icon.ico'
+$iconLocation = if (Test-Path -LiteralPath $icon) { $icon } else { "$exe,0" }
 $shell = New-Object -ComObject WScript.Shell
 function New-Shortcut($path) {
     $lnk = $shell.CreateShortcut($path)
     $lnk.TargetPath = $exe
     $lnk.WorkingDirectory = $InstallDir
-    $lnk.IconLocation = "$exe,0"
+    $lnk.IconLocation = $iconLocation
     $lnk.Description = 'Create, save and edit Pokémon RPG character sheets'
     $lnk.Save()
 }
@@ -138,6 +139,12 @@ New-Shortcut $StartMenu
 if (-not $NoDesktopShortcut) { New-Shortcut $DesktopLnk }
 
 $version = (Get-Item $exe).VersionInfo.ProductVersion
+$versionFile = Join-Path $InstallDir 'app-version.txt'
+if (Test-Path -LiteralPath $versionFile) {
+    $packagedVersion = (Get-Content -Raw -LiteralPath $versionFile).Trim()
+    if ($packagedVersion) { $version = $packagedVersion }
+}
+if ([string]::IsNullOrWhiteSpace($version)) { $version = 'unknown' }
 New-Item -Force -Path $UninstallKey | Out-Null
 $size = [int]((Get-ChildItem -Recurse $InstallDir | Measure-Object -Property Length -Sum).Sum / 1KB)
 $values = @{
@@ -145,7 +152,7 @@ $values = @{
     DisplayVersion  = "$version"
     Publisher       = 'Faeres'
     InstallLocation = $InstallDir
-    DisplayIcon     = "$exe,0"
+    DisplayIcon     = $iconLocation
     UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstaller`" -Uninstall"
     NoModify        = 1
     NoRepair        = 1

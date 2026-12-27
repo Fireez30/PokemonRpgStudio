@@ -1,25 +1,25 @@
-﻿<#
+<#
 .SYNOPSIS
-    Builds Pokémon RPG Studio release packages into .\dist
-.PARAMETER Target
-    windows (default), linux or all. Linux builds can be cross-compiled from Windows,
-    but the AppImage must be built on Linux (scripts/build.sh appimage).
-.PARAMETER Arch
-    x64 (default) or arm64.
+    Builds native Windows packages for Pokémon RPG Studio into .\dist.
+.DESCRIPTION
+    Runs workspace tests unless -SkipTests is supplied, builds the app package with
+    Cargo, and produces a versioned folder and ZIP. When Inno Setup is installed,
+    a setup executable is also produced unless -NoInstaller is supplied.
+    Run this script on Windows with a native Windows Rust toolchain.
+.PARAMETER Configuration
+    Release (default) or Debug.
 .PARAMETER SkipTests
-    Don't run the unit tests first.
+    Don't run workspace tests first.
 .PARAMETER Offline
-    Restore packages from the local NuGet cache only (no network).
+    Pass --offline to Cargo.
 .PARAMETER NoInstaller
-    Don't build the Inno Setup installer even if Inno Setup is installed.
+    Don't build the Inno Setup installer even when Inno Setup is installed.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\build.ps1
-    powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Target all -Arch x64
+    powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Configuration Debug -SkipTests
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('windows', 'linux', 'all')][string]$Target = 'windows',
-    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
     [switch]$SkipTests,
     [switch]$Offline,
@@ -29,66 +29,141 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
 
-$dotnet = Require-Dotnet
-$dataArgs = Get-GameDataArgs
+if ($env:OS -ne 'Windows_NT') {
+    Fail 'build.ps1 must run natively on Windows. Use scripts/build.sh for Linux packages.'
+}
+
+$rust = Require-Rust
+$cargo = $rust.Cargo
+if ($rust.Host -like 'x86_64*windows*') { $Arch = 'x64' }
+elseif ($rust.Host -like 'aarch64*windows*') { $Arch = 'arm64' }
+else { Fail "Unsupported native Rust host '$($rust.Host)'. Use an x86_64 or aarch64 Windows toolchain." }
+
+Write-Ok "Cargo $($rust.CargoVersion) found: $cargo"
+Write-Ok "rustc $($rust.RustcVersion) found: $($rust.Rustc); native host: $($rust.Host)"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-$restoreArgs = @()
+$cargoOptions = @()
 if ($Offline) {
-    $cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
-    if (-not (Test-Path $cache)) { Fail "No local NuGet cache at ${cache}: run once online (scripts\setup.ps1)." }
-    $restoreArgs = @("-p:RestoreSources=$cache")
-    Write-Info "Offline build: packages from $cache"
+    $cargoOptions = @('--offline')
+    Write-Info 'Offline mode: Cargo will use locally cached dependencies'
 }
 
-if (-not $SkipTests) {
-    Write-Info 'Running unit tests'
-    & $dotnet test $TestProject -c $Configuration --nologo -v quiet @dataArgs @restoreArgs
-    if ($LASTEXITCODE -ne 0) { Fail 'Unit tests failed.' }
-    Write-Ok 'Tests passed'
-}
-
-function Publish-App([string]$rid, [string]$outDir) {
-    Write-Info "Publishing $rid ($Configuration)"
-    if (Test-Path $outDir) { Remove-Item -Recurse -Force -LiteralPath $outDir }
-    # Windows: a plain folder (exe + DLLs). A single-file exe that extracts native libraries at
-    # runtime is a packer-like pattern that Windows Defender often flags as a false positive.
-    $single = if ($rid -like 'win-*') { @('-p:PublishSingleFile=false') }
-              else { @('-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true') }
-    & $dotnet publish $AppProject -c $Configuration -r $rid --self-contained true `
-        @single -p:DebugType=None -p:DebugSymbols=false @dataArgs @restoreArgs -o $outDir --nologo -v quiet
-    if ($LASTEXITCODE -ne 0) { Fail "dotnet publish failed for $rid." }
-    Copy-Item (Join-Path $ProjectRoot 'README.md') $outDir
-}
-
-if ($Target -in 'windows', 'all') {
-    $winDir = Join-Path $DistDir "$AppName-$AppVersion-win-$Arch"
-    Publish-App "win-$Arch" $winDir
-    Copy-Item (Join-Path $PSScriptRoot 'install.ps1') $winDir
-    $zip = "$winDir.zip"
-    if (Test-Path $zip) { Remove-Item -Force -LiteralPath $zip }
-    Compress-Archive -Path $winDir -DestinationPath $zip
-    Write-Ok "Windows build: dist\$(Split-Path $winDir -Leaf)\ and dist\$(Split-Path $zip -Leaf)"
-
-    $iscc = if ($NoInstaller) { $null } else { Find-InnoSetup }
-    if ($iscc) {
-        Write-Info 'Building the setup .exe with Inno Setup'
-        & $iscc /Q "/DAppVersion=$AppVersion" "/DSourceDir=$winDir" "/DOutputDir=$DistDir" "/DArch=$Arch" `
-            (Join-Path $ProjectRoot 'packaging\windows\installer.iss')
-        if ($LASTEXITCODE -ne 0) { Fail 'Inno Setup failed.' }
-        Write-Ok "Installer: dist\$AppName-$AppVersion-win-$Arch-setup.exe"
-    } elseif (-not $NoInstaller) {
-        Write-Warn 'Inno Setup not found: no setup .exe built. It is the recommended Windows package (install it from https://jrsoftware.org/isdl.php); the zip + install.ps1 still work.'
+Push-Location $ProjectRoot
+try {
+    if (-not $SkipTests) {
+        Write-Info 'Running workspace tests'
+        $arguments = @($cargoOptions) + @('test', '--workspace')
+        & $cargo @arguments
+        if ($LASTEXITCODE -ne 0) { Fail 'Workspace tests failed.' }
+        Write-Ok 'Tests passed'
     }
+    else {
+        Write-Info 'Skipping workspace tests (-SkipTests)'
+    }
+
+    $profileDir = 'debug'
+    $buildArguments = @('build', '-p', $AppPackage)
+    if ($Configuration -eq 'Release') {
+        $profileDir = 'release'
+        $buildArguments = @('build', '--release', '-p', $AppPackage)
+    }
+    Write-Info "Building $AppPackage with Cargo's $Configuration profile"
+    $arguments = @($cargoOptions) + $buildArguments
+    & $cargo @arguments
+    if ($LASTEXITCODE -ne 0) { Fail 'Cargo build failed.' }
+}
+finally {
+    Pop-Location
 }
 
-if ($Target -in 'linux', 'all') {
-    $linuxDir = Join-Path $DistDir "$AppName-$AppVersion-linux-$Arch"
-    Publish-App "linux-$Arch" $linuxDir
-    Copy-Item (Join-Path $PSScriptRoot 'install.sh') $linuxDir
-    Copy-Item (Join-Path $ProjectRoot 'packaging\linux\pokemon-rpg-studio.png') $linuxDir
-    Copy-Item (Join-Path $ProjectRoot 'packaging\linux\pokemon-rpg-studio.desktop') $linuxDir
-    Write-Ok "Linux build: dist\$(Split-Path $linuxDir -Leaf)\ (run 'chmod +x PokemonRpgStudio install.sh' on Linux; build the AppImage on Linux)"
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $ProjectRoot 'target' }
+if (-not ([IO.Path]::IsPathRooted($targetDir))) { $targetDir = Join-Path $ProjectRoot $targetDir }
+$targetDir = [IO.Path]::GetFullPath($targetDir)
+$binary = Join-Path (Join-Path $targetDir $profileDir) "$AppName.exe"
+if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { Fail "Expected binary was not produced: $binary" }
+
+function Copy-GameData([string]$PackageDir, [hashtable]$Paths) {
+    $defaults = Join-Path $PackageDir 'DefaultData'
+    $dataDir = $Paths.Data
+    $imagesDir = $Paths.Images
+    $copied = 0
+    $missing = @()
+
+    if (Test-Path -LiteralPath $dataDir -PathType Container) {
+        New-Item -ItemType Directory -Force -Path $defaults | Out-Null
+        foreach ($file in 'pokemon.json', 'moves.json', 'abilities.json', 'type_chart.json') {
+            $source = Join-Path $dataDir $file
+            if (Test-Path -LiteralPath $source -PathType Leaf) {
+                Copy-Item -Force -LiteralPath $source -Destination (Join-Path $defaults $file)
+                $copied++
+            }
+            elseif ($file -ne 'type_chart.json') {
+                $missing += $file
+            }
+        }
+    }
+    else {
+        $missing += $dataDir
+    }
+
+    if (Test-Path -LiteralPath $imagesDir -PathType Container) {
+        $images = @(Get-ChildItem -LiteralPath $imagesDir -File |
+            Where-Object { $_.Extension -in '.png', '.jpg', '.jpeg', '.webp' })
+        foreach ($image in $images) {
+            $imagePath = $image.FullName
+            $imageName = $image.Name
+            $imageDefaults = Join-Path $defaults 'images'
+            New-Item -ItemType Directory -Force -Path $imageDefaults | Out-Null
+            Copy-Item -Force -LiteralPath $imagePath -Destination (Join-Path $imageDefaults $imageName)
+            $copied++
+        }
+    }
+    else {
+        $missing += $imagesDir
+    }
+
+    if ($copied -eq 0) {
+        Write-Warn "No optional game data files found; packaging without DefaultData. Expected data at $dataDir and images at $imagesDir; set POKEMON_DATA_DIR or POKEMON_IMAGES_DIR to include them."
+        if (Test-Path -LiteralPath $defaults) { Remove-DistPath $defaults }
+        return
+    }
+    if ($missing.Count -gt 0) {
+        Write-Warn "Optional game data is incomplete ($($missing -join ', ')); packaging the available files only."
+    }
+
+    Write-DataVersion $PackageDir
+    Write-Ok 'DefaultData included with SHA-256 hashes in data-version.txt'
+}
+
+$winDir = Join-Path $DistDir "$AppName-$AppVersion-win-$Arch"
+Write-Info "Assembling $(Split-Path $winDir -Leaf)"
+Remove-DistPath $winDir
+New-Item -ItemType Directory -Force -Path $winDir | Out-Null
+Copy-Item -LiteralPath $binary -Destination (Join-Path $winDir "$AppName.exe")
+Copy-Item -LiteralPath (Join-Path $ProjectRoot 'README.md') -Destination (Join-Path $winDir 'README.md')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -Destination (Join-Path $winDir 'install.ps1')
+Copy-Item -LiteralPath (Join-Path $ProjectRoot 'packaging\windows\app-icon.ico') -Destination (Join-Path $winDir 'app-icon.ico')
+Set-Content -LiteralPath (Join-Path $winDir 'app-version.txt') -Value $AppVersion -Encoding ASCII
+$gameData = Get-GameDataPaths
+Copy-GameData -PackageDir $winDir -Paths $gameData
+
+$zip = "$winDir.zip"
+Remove-DistPath $zip
+Compress-Archive -Path $winDir -DestinationPath $zip
+Write-Ok "Windows build: dist\$(Split-Path $winDir -Leaf)\ and dist\$(Split-Path $zip -Leaf)"
+
+$iscc = $null
+if (-not $NoInstaller) { $iscc = Find-InnoSetup }
+if ($iscc) {
+    Write-Info 'Building the setup executable with Inno Setup'
+    $installerScript = Join-Path $ProjectRoot 'packaging\windows\installer.iss'
+    & $iscc /Q "/DAppVersion=$AppVersion" "/DSourceDir=$winDir" "/DOutputDir=$DistDir" "/DArch=$Arch" $installerScript
+    if ($LASTEXITCODE -ne 0) { Fail 'Inno Setup failed.' }
+    Write-Ok "Installer: dist\$AppName-$AppVersion-win-$Arch-setup.exe"
+}
+elseif (-not $NoInstaller) {
+    Write-Warn 'Inno Setup not found: no setup executable built. Install it from https://jrsoftware.org/isdl.php; the folder, ZIP, and install.ps1 remain available.'
 }
 
 Write-Ok "Done. Packages are in $DistDir"

@@ -1,0 +1,28 @@
+[package]
+name = "pokemon-rpg-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Pokémon RPG Studio desktop application"
+
+[[bin]]
+name = "PokemonRpgStudio"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+eframe.workspace = true
+fontdue = "0.9"
+image.workspace = true
+pokemon-rpg-studio-core = { path = "../core" }
+tiny-skia = "0.12"
+rand.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+uuid.workspace = true

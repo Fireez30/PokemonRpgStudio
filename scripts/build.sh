@@ -1,102 +1,145 @@
 #!/usr/bin/env bash
-# Builds Pokémon RPG Studio release packages into ./dist
+# Builds native Linux packages for Pokémon RPG Studio into ./dist.
 #
 # Usage: ./scripts/build.sh [targets...] [options]
-#   targets   linux     self-contained Linux executable (folder + .tar.gz)
-#             appimage  Linux AppImage (run ./scripts/setup.sh first for appimagetool)
-#             windows   self-contained Windows folder (exe + DLLs, .zip), cross-compiled;
-#                       the setup .exe needs Inno Setup, i.e. scripts\build.ps1 on Windows
-#             android   Android APK for phones, tablets and foldables (arm64 + x64);
-#                       run ./scripts/setup.sh --android first. Not part of "all".
-#             all       linux + appimage + windows (default)
-#   options   --arch x64|arm64   CPU architecture (default: this machine)
-#             --skip-tests       don't run the unit tests first
-#             --offline          restore packages from the local NuGet cache only (no network)
-#             --debug            Debug configuration instead of Release
+#   targets       linux     executable folder + .tar.gz (default)
+#                 appimage  Linux AppImage (requires appimagetool)
+#                 all       linux + appimage
+#   options       --skip-tests  do not run workspace tests first
+#                 --offline     pass --offline to Cargo
+#                 --debug       use Cargo's debug profile instead of --release
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+usage() {
+    sed -n '2,11p' "$0"
+}
+
 TARGETS=()
-ARCH=""
 RUN_TESTS=1
 OFFLINE=0
-CONFIG="Release"
+DEBUG=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        linux|appimage|windows|android) TARGETS+=("$1") ;;
-        all) TARGETS+=(linux appimage windows) ;;
-        --arch) ARCH="${2:-}"; shift ;;
+        linux|appimage) TARGETS+=("$1") ;;
+        all) TARGETS+=(linux appimage) ;;
         --skip-tests) RUN_TESTS=0 ;;
         --offline) OFFLINE=1 ;;
-        --debug) CONFIG="Debug" ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        --debug) DEBUG=1 ;;
+        -h|--help) usage; exit 0 ;;
         *) die "Unknown argument: $1 (see --help)" ;;
     esac
     shift
 done
-[[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(linux appimage windows)
+[[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(linux)
 
-require_dotnet
-check_game_data
-resolve_arch "$ARCH"
+has_target() {
+    local target
+    for target in "${TARGETS[@]}"; do
+        [[ "$target" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Copies whatever optional defaults are available; missing data never fails a compile.
+package_game_data() {
+    local package_dir="$1"
+    local defaults="$package_dir/DefaultData"
+    local copied=0
+    local missing=()
+    local f image
+    locate_game_data
+
+    if [[ -d "$GAME_DATA_DIR" ]]; then
+        mkdir -p "$defaults"
+        for f in pokemon.json moves.json abilities.json type_chart.json; do
+            if [[ -f "$GAME_DATA_DIR/$f" ]]; then
+                cp "$GAME_DATA_DIR/$f" "$defaults/$f"
+                copied=1
+            elif [[ "$f" != "type_chart.json" ]]; then
+                missing+=("$f")
+            fi
+        done
+    else
+        missing+=("$GAME_DATA_DIR")
+    fi
+
+    if [[ -d "$GAME_IMAGES_DIR" ]]; then
+        while IFS= read -r -d '' image; do
+            mkdir -p "$defaults/images"
+            cp "$image" "$defaults/images/$(basename "$image")"
+            copied=1
+        done < <(
+            find "$GAME_IMAGES_DIR" -maxdepth 1 -type f \
+                \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) -print0
+        )
+    else
+        missing+=("$GAME_IMAGES_DIR")
+    fi
+
+    if [[ $copied -eq 0 ]]; then
+        warn "No optional game data files found; packaging without DefaultData. Expected data at $GAME_DATA_DIR and images at $GAME_IMAGES_DIR; set POKEMON_DATA_DIR or POKEMON_IMAGES_DIR to include them."
+        if [[ -e "$defaults" ]]; then clean_dist_path "$defaults"; fi
+        return 0
+    fi
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        warn "Optional game data is incomplete (${missing[*]}); packaging the available files only."
+    fi
+
+    write_data_version "$package_dir"
+    ok "DefaultData included with SHA-256 hashes in data-version.txt"
+}
+
+require_rust
+resolve_arch
+ok "Cargo $CARGO_VERSION found: $CARGO"
 mkdir -p "$DIST_DIR"
+cd "$PROJECT_ROOT"
 
-# --offline: the packages are taken from the local cache (filled by a previous online build/setup).
-RESTORE_ARGS=()
+CARGO_OPTIONS=()
 if [[ $OFFLINE -eq 1 ]]; then
-    NUGET_CACHE="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
-    [[ -d "$NUGET_CACHE" ]] || die "No local NuGet cache at $NUGET_CACHE: run once online (./scripts/setup.sh)."
-    RESTORE_ARGS=("-p:RestoreSources=$NUGET_CACHE")
-    info "Offline build: packages from $NUGET_CACHE"
+    CARGO_OPTIONS=(--offline)
+    info "Offline mode: Cargo will use locally cached dependencies"
 fi
-
-has_target() { local t; for t in "${TARGETS[@]}"; do [[ "$t" == "$1" ]] && return 0; done; return 1; }
 
 if [[ $RUN_TESTS -eq 1 ]]; then
-    info "Running unit tests"
-    "$DOTNET" test "$TEST_PROJECT" -c "$CONFIG" --nologo -v quiet "${MSBUILD_DATA_ARGS[@]}" "${RESTORE_ARGS[@]}"
+    info "Running workspace tests"
+    "$CARGO" "${CARGO_OPTIONS[@]}" test --workspace
     ok "Tests passed"
+else
+    info "Skipping workspace tests (--skip-tests)"
 fi
 
-publish() { # rid output_dir
-    info "Publishing $1 ($CONFIG)"
-    [[ -e "$2" ]] && clean_dist_dir "$2"
-    # Windows: a plain folder (exe + DLLs). A single-file exe that extracts native libraries at
-    # runtime is a packer-like pattern that Windows Defender often flags as a false positive.
-    local single=(-p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true)
-    [[ "$1" == win-* ]] && single=(-p:PublishSingleFile=false)
-    "$DOTNET" publish "$APP_PROJECT" -c "$CONFIG" -r "$1" --self-contained true \
-        "${single[@]}" -p:DebugType=None -p:DebugSymbols=false "${MSBUILD_DATA_ARGS[@]}" "${RESTORE_ARGS[@]}" \
-        -o "$2" --nologo -v quiet
-    cp "$PROJECT_ROOT/README.md" "$2/README.md"
-}
+PROFILE_DIR="release"
+if [[ $DEBUG -eq 1 ]]; then
+    PROFILE_DIR="debug"
+    info "Building $APP_PACKAGE with Cargo's debug profile"
+    "$CARGO" "${CARGO_OPTIONS[@]}" build -p "$APP_PACKAGE"
+else
+    info "Building $APP_PACKAGE with Cargo's release profile"
+    "$CARGO" "${CARGO_OPTIONS[@]}" build --release -p "$APP_PACKAGE"
+fi
 
-make_zip() { # source_dir zip_file
-    [[ -e "$2" ]] && clean_dist_dir "$2"
-    if command -v zip >/dev/null 2>&1; then
-        (cd "$(dirname "$1")" && zip -qr "$2" "$(basename "$1")")
-    else
-        python3 - "$1" "$2" <<'PY'
-import os, sys, zipfile
-src, dst = sys.argv[1], sys.argv[2]
-base = os.path.dirname(src)
-with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
-    for root, _, files in os.walk(src):
-        for f in files:
-            p = os.path.join(root, f)
-            z.write(p, os.path.relpath(p, base))
-PY
-    fi
-}
+TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
+[[ "$TARGET_DIR" = /* ]] || TARGET_DIR="$PROJECT_ROOT/$TARGET_DIR"
+BINARY="$TARGET_DIR/$PROFILE_DIR/$APP_NAME"
+[[ -f "$BINARY" ]] || die "Expected binary was not produced: $BINARY"
 
-LINUX_DIR="$DIST_DIR/$APP_NAME-$APP_VERSION-linux-$RID_ARCH"
-
+LINUX_DIR="$DIST_DIR/$APP_NAME-$APP_VERSION-linux-$PACKAGE_ARCH"
 if has_target linux || has_target appimage; then
-    publish "linux-$RID_ARCH" "$LINUX_DIR"
+    info "Assembling $(basename "$LINUX_DIR")"
+    clean_dist_path "$LINUX_DIR"
+    mkdir -p "$LINUX_DIR"
+    cp "$BINARY" "$LINUX_DIR/$APP_NAME"
     chmod +x "$LINUX_DIR/$APP_NAME"
+    cp "$PROJECT_ROOT/README.md" "$LINUX_DIR/README.md"
     cp "$PROJECT_ROOT/packaging/linux/$APP_ID.png" "$LINUX_DIR/$APP_ID.png"
     cp "$PROJECT_ROOT/packaging/linux/$APP_ID.desktop" "$LINUX_DIR/$APP_ID.desktop"
     cp "$SCRIPT_DIR/install.sh" "$LINUX_DIR/install.sh"
+    chmod +x "$LINUX_DIR/install.sh"
+    package_game_data "$LINUX_DIR"
+
     if has_target linux; then
+        clean_dist_path "$LINUX_DIR.tar.gz"
         tar -C "$DIST_DIR" -czf "$LINUX_DIR.tar.gz" "$(basename "$LINUX_DIR")"
         ok "Linux build: dist/$(basename "$LINUX_DIR")/ and dist/$(basename "$LINUX_DIR").tar.gz"
     fi
@@ -104,18 +147,18 @@ fi
 
 if has_target appimage; then
     tool="$TOOLS_DIR/appimagetool-$APPIMAGE_ARCH.AppImage"
-    if [[ ! -x "$tool" ]] && command -v appimagetool >/dev/null 2>&1; then tool="$(command -v appimagetool)"; fi
-    [[ -x "$tool" ]] || die "appimagetool not found. Run ./scripts/setup.sh (or install appimagetool)."
+    if [[ ! -x "$tool" ]] && command -v appimagetool >/dev/null 2>&1; then
+        tool="$(command -v appimagetool)"
+    fi
+    [[ -x "$tool" ]] || die "appimagetool not found. Run ./scripts/setup.sh or install appimagetool."
 
     info "Building the AppImage"
     APPDIR="$DIST_DIR/AppDir"
-    [[ -e "$APPDIR" ]] && clean_dist_dir "$APPDIR"
+    clean_dist_path "$APPDIR"
     mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
     cp -a "$LINUX_DIR/." "$APPDIR/usr/bin/"
-    # The game data (JSON files and sprites, DefaultData/) is inside the AppImage, so it works on its own
-    # (Gear Lever, AppImageLauncher…); the application updates the user's data folder when it changes.
     for extra in install.sh "$APP_ID.desktop" "$APP_ID.png"; do
-        [[ -e "$APPDIR/usr/bin/$extra" ]] && clean_dist_dir "$APPDIR/usr/bin/$extra"
+        clean_dist_path "$APPDIR/usr/bin/$extra"
     done
     install -m 755 "$PROJECT_ROOT/packaging/linux/AppRun" "$APPDIR/AppRun"
     cp "$PROJECT_ROOT/packaging/linux/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
@@ -125,53 +168,12 @@ if has_target appimage; then
     ln -sf "$APP_ID.png" "$APPDIR/.DirIcon"
 
     APPIMAGE="$DIST_DIR/$APP_NAME-$APP_VERSION-$APPIMAGE_ARCH.AppImage"
-    [[ -e "$APPIMAGE" ]] && clean_dist_dir "$APPIMAGE"
-    # APPIMAGE_EXTRACT_AND_RUN lets appimagetool run without FUSE (containers, CI).
+    clean_dist_path "$APPIMAGE"
+    # Allows appimagetool to run without FUSE in containers and CI.
     ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --no-appstream "$APPDIR" "$APPIMAGE"
     chmod +x "$APPIMAGE"
-    clean_dist_dir "$APPDIR"
-    # Leftovers of older builds, when the data was delivered beside the AppImage.
-    [[ -e "$DIST_DIR/$APP_NAME-data" ]] && clean_dist_dir "$DIST_DIR/$APP_NAME-data"
-    for old in "$DIST_DIR"/$APP_NAME-*-data.zip; do [[ -e "$old" ]] && clean_dist_dir "$old"; done
-    ok "AppImage (game data included): dist/$(basename "$APPIMAGE")"
-fi
-
-if has_target windows; then
-    WIN_DIR="$DIST_DIR/$APP_NAME-$APP_VERSION-win-$RID_ARCH"
-    publish "win-$RID_ARCH" "$WIN_DIR"
-    cp "$SCRIPT_DIR/install.ps1" "$WIN_DIR/install.ps1"
-    make_zip "$WIN_DIR" "$WIN_DIR.zip"
-    ok "Windows build: dist/$(basename "$WIN_DIR")/ and dist/$(basename "$WIN_DIR").zip"
-fi
-
-if has_target android; then
-    require_android_toolchain
-    APK="$DIST_DIR/$APP_NAME-$APP_VERSION-android.apk"
-    APK_OUT="$DIST_DIR/android-build"
-    [[ -e "$APK_OUT" ]] && clean_dist_dir "$APK_OUT"
-    # Signing: set ANDROID_KEYSTORE (+ ANDROID_KEYSTORE_PASS, ANDROID_KEY_ALIAS) to sign with your own key, so
-    # that updates install over the previous version. Without it, the build signs with the .NET Android debug
-    # key (~/.local/share/Xamarin/Mono for Android/debug.keystore on this machine): fine for your own devices,
-    # but keep that file, as an APK signed with another key can only be installed after uninstalling the app.
-    SIGN_ARGS=()
-    if [[ -n "${ANDROID_KEYSTORE:-}" ]]; then
-        [[ -f "$ANDROID_KEYSTORE" ]] || die "ANDROID_KEYSTORE not found: $ANDROID_KEYSTORE"
-        [[ -n "${ANDROID_KEYSTORE_PASS:-}" ]] || die "Set ANDROID_KEYSTORE_PASS with ANDROID_KEYSTORE"
-        SIGN_ARGS=(-p:AndroidKeyStore=true "-p:AndroidSigningKeyStore=$ANDROID_KEYSTORE"
-                   "-p:AndroidSigningKeyAlias=${ANDROID_KEY_ALIAS:-pokemonrpgstudio}"
-                   "-p:AndroidSigningStorePass=env:ANDROID_KEYSTORE_PASS" "-p:AndroidSigningKeyPass=env:ANDROID_KEYSTORE_PASS")
-        info "Signing with $ANDROID_KEYSTORE"
-    fi
-    info "Building the Android APK ($CONFIG)"
-    "$DOTNET" publish "$ANDROID_PROJECT" -c "$CONFIG" -f net10.0-android \
-        "${ANDROID_MSBUILD_ARGS[@]}" "${MSBUILD_DATA_ARGS[@]}" "${RESTORE_ARGS[@]}" "${SIGN_ARGS[@]}" \
-        -o "$APK_OUT" --nologo -v quiet
-    signed="$(find "$APK_OUT" -maxdepth 1 -name '*-Signed.apk' | head -n1)"
-    [[ -n "$signed" ]] || die "No signed APK produced in $APK_OUT"
-    [[ -e "$APK" ]] && clean_dist_dir "$APK"
-    mv "$signed" "$APK"
-    clean_dist_dir "$APK_OUT"
-    ok "Android APK: dist/$(basename "$APK") ($(du -h "$APK" | cut -f1))"
+    clean_dist_path "$APPDIR"
+    ok "AppImage: dist/$(basename "$APPIMAGE")"
 fi
 
 ok "Done. Packages are in $DIST_DIR"

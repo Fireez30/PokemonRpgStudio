@@ -12,7 +12,7 @@
 # Game data: pokemon.json, moves.json, abilities.json, type_chart.json and the sprites of your data
 # folder are replaced by the package's ones (sprites you added are kept). Sheets, teams, zones and
 # settings are never touched. With --system, the data of the user running sudo is updated.
-# AppImage: the data is inside it and the application itself updates the data folder (--keep-data has no effect).
+# AppImage: bundled defaults, when present, are managed by the application (--keep-data has no effect).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,8 +63,6 @@ remove_app_dir() {
 if [[ $UNINSTALL -eq 1 ]]; then
     remove_app_dir
     rm -f -- "${BIN_DIR:?}/$APP_ID" "${DESKTOP_DIR:?}/$APP_ID.desktop" "${ICON_DIR:?}/$APP_ID.png"
-    # Native libraries extracted by the .NET single-file host on first launch.
-    if [[ $SYSTEM -eq 0 && -d "${HOME:?}/.net/$APP_NAME" ]]; then rm -rf -- "${HOME:?}/.net/${APP_NAME:?}"; fi
     refresh_caches
     echo "✔ Pokémon RPG Studio uninstalled. Your sheets and data files are kept in ~/.local/share/PokemonRpgStudio"
     exit 0
@@ -102,9 +100,9 @@ mkdir -p "$APP_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 if [[ "$MODE" == "appimage" ]]; then
     install -m 755 "$SOURCE" "$APP_DIR/$APP_NAME.AppImage"
     EXEC="$APP_DIR/$APP_NAME.AppImage"
-    # The game data is inside the AppImage: the application updates the data folder itself on its next start.
+    # Bundled defaults, when present, are managed by the application on its next start.
     DEFAULTS=""
-    echo "  data: included in the AppImage, updated by the application on its next start"
+    echo "  data: existing user data is preserved; bundled defaults are application-managed"
 else
     cp -a "$SOURCE/." "$APP_DIR/"
     rm -f -- "${APP_DIR:?}/install.sh"
@@ -142,16 +140,12 @@ update_data() {
             echo "  data: $f → $USER_DATA"
         fi
     done
-    # type_chart.json: the package's copy when it has one; otherwise the old file is removed and the
-    # application writes its built-in (up to date) chart on the next start.
+    # type_chart.json is optional: copy it when supplied, otherwise leave the user's file alone.
     if [[ -f "$DEFAULTS/type_chart.json" ]]; then
         if [[ ! -f "$USER_DATA/type_chart.json" || $UPDATE_DATA -eq 1 ]]; then
             cp "$DEFAULTS/type_chart.json" "$USER_DATA/type_chart.json"
             echo "  data: type_chart.json → $USER_DATA"
         fi
-    elif [[ $UPDATE_DATA -eq 1 && -f "$USER_DATA/type_chart.json" ]]; then
-        rm -f -- "$USER_DATA/type_chart.json"
-        echo "  data: type_chart.json reset (rewritten from the application's chart on next start)"
     fi
     # Stamp of the data now in the folder, so the application doesn't copy everything again
     # (and leaves the files alone with --keep-data).
