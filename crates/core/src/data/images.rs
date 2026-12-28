@@ -39,6 +39,9 @@ fn io_error(path: &Path, source: io::Error) -> ImageError {
 pub struct ImageResolver {
     pub images_dir: PathBuf,
     cache: Mutex<HashMap<String, Option<PathBuf>>>,
+    /// Cached result of [`image_count`](Self::image_count); `None` means the
+    /// directory has not been counted since the last `clear_cache`.
+    image_count: Mutex<Option<usize>>,
 }
 
 impl ImageResolver {
@@ -48,6 +51,7 @@ impl ImageResolver {
         Self {
             images_dir: images_dir.as_ref().to_path_buf(),
             cache: Mutex::new(HashMap::new()),
+            image_count: Mutex::new(None),
         }
     }
 
@@ -61,6 +65,10 @@ impl ImageResolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        *self
+            .image_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     pub fn is_image_file(path: impl AsRef<Path>) -> bool {
@@ -81,6 +89,23 @@ impl ImageResolver {
     /// count zero, matching Directory.Exists in the reference implementation.
     pub fn count_images(dir: impl AsRef<Path>) -> usize {
         Self::try_count_images(dir).unwrap_or(0)
+    }
+
+    /// Count the image files in this resolver's directory, caching the result
+    /// until [`clear_cache`](Self::clear_cache) runs. Unlike
+    /// [`count_images`](Self::count_images) this never touches the filesystem
+    /// on a cache hit, so it is safe to call from per-frame UI code.
+    pub fn image_count(&self) -> usize {
+        let mut cached = self
+            .image_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = *cached {
+            return count;
+        }
+        let count = Self::count_images(&self.images_dir);
+        *cached = Some(count);
+        count
     }
 
     pub fn try_count_images(dir: impl AsRef<Path>) -> Result<usize, ImageError> {

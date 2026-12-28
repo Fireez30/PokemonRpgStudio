@@ -292,6 +292,12 @@ pub fn decode_image(
 #[derive(Default)]
 pub struct ImageTextureCache {
     entries: HashMap<ImageCacheKey, Result<TextureHandle, ImageCacheError>>,
+    /// Memoized canonical keys per requested path. Canonicalizing is a
+    /// filesystem syscall, so without this memo every cache hit would still
+    /// touch the disk; with thousands of sprites on screen that dominated
+    /// frame time. Only successful resolutions are memoized, so a file that
+    /// appears later still resolves without waiting for [`clear`](Self::clear).
+    canonical_keys: HashMap<(PathBuf, u32), ImageCacheKey>,
 }
 
 impl ImageTextureCache {
@@ -303,13 +309,23 @@ impl ImageTextureCache {
     ///
     /// Both successful textures and decoding errors are cached. Call [`clear`](Self::clear)
     /// after replacing an image on disk or when a renderer changes its texture limit.
+    /// Cache hits never touch the filesystem: the canonical key of a requested
+    /// path is memoized on first use and dropped by [`clear`](Self::clear).
     pub fn get(
         &mut self,
         ctx: &Context,
         path: impl AsRef<Path>,
         decode_width: u32,
     ) -> Result<TextureHandle, ImageCacheError> {
-        let key = canonical_key(path.as_ref(), decode_width)?;
+        let lookup = (path.as_ref().to_path_buf(), decode_width);
+        let key = match self.canonical_keys.get(&lookup) {
+            Some(key) => key.clone(),
+            None => {
+                let key = canonical_key(path.as_ref(), decode_width)?;
+                self.canonical_keys.insert(lookup, key.clone());
+                key
+            }
+        };
         if let Some(cached) = self.entries.get(&key) {
             return cached.clone();
         }
@@ -355,9 +371,11 @@ impl ImageTextureCache {
         self.get(ctx, path, decode_width).ok()
     }
 
-    /// Drop all CPU/GPU cache entries and forget cached failures.
+    /// Drop all CPU/GPU cache entries, memoized canonical keys, and forget
+    /// cached failures.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.canonical_keys.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -452,5 +470,57 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn cache_hits_memoize_canonical_keys_without_touching_the_filesystem() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("sprite.png");
+        write_test_png(&path, 4, 2);
+        let context = Context::default();
+        let mut cache = ImageTextureCache::new();
+
+        let _ = cache.get(&context, &path, 4).expect("first texture");
+        let _ = cache.get(&context, &path, 4).expect("cached texture");
+        assert_eq!(cache.canonical_keys.len(), 1, "one memoized key");
+
+        // An equivalent but differently-spelled path canonicalizes to the same
+        // key, so it shares the texture while keeping its own memo entry.
+        // (`Path` equality already ignores interior `.` components, so `..`
+        // is used to get a genuinely different lookup key.)
+        let sub = directory.path().join("sub");
+        std::fs::create_dir(&sub).expect("sub dir");
+        let spelled = sub.join("..").join("sprite.png");
+        assert_ne!(spelled, path);
+        let via_spelled = cache.get(&context, &spelled, 4).expect("spelled texture");
+        assert_eq!(
+            via_spelled.id(),
+            cache.get(&context, &path, 4).unwrap().id()
+        );
+        assert_eq!(cache.canonical_keys.len(), 2);
+        assert_eq!(cache.len(), 1, "same canonical key, one texture");
+
+        cache.clear();
+        assert!(cache.canonical_keys.is_empty(), "clear drops the memo");
+    }
+
+    #[test]
+    fn missing_files_are_not_memoized_so_late_sprites_still_resolve() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("late.png");
+        let context = Context::default();
+        let mut cache = ImageTextureCache::new();
+
+        assert!(cache.get(&context, &path, 4).is_err());
+        assert!(
+            cache.canonical_keys.is_empty(),
+            "failed canonicalizations must not be memoized"
+        );
+
+        write_test_png(&path, 4, 2);
+        assert!(
+            cache.get(&context, &path, 4).is_ok(),
+            "a sprite installed after a miss resolves without a clear"
+        );
     }
 }

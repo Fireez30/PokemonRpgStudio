@@ -565,6 +565,35 @@ fn image_names_candidates_cache_seed_and_install_match_the_reference() {
 }
 
 #[test]
+fn image_count_is_cached_until_the_resolver_cache_is_cleared() {
+    let temp = tempdir().unwrap();
+    let images = temp.path().join("images");
+    fs::create_dir_all(&images).unwrap();
+    let resolver = ImageResolver::new(&images);
+
+    assert_eq!(resolver.image_count(), 0, "empty directory");
+    fs::write(images.join("pikachu.png"), "sprite").unwrap();
+    fs::write(images.join("notes.txt"), "not a sprite").unwrap();
+    assert_eq!(
+        resolver.image_count(),
+        0,
+        "the first count is cached until clear_cache"
+    );
+
+    resolver.clear_cache();
+    assert_eq!(resolver.image_count(), 1, "only image files are counted");
+    assert_eq!(
+        resolver.image_count(),
+        1,
+        "a warm cache never touches the directory again"
+    );
+
+    fs::write(images.join("eevee.png"), "sprite").unwrap();
+    resolver.clear_cache();
+    assert_eq!(resolver.image_count(), 2);
+}
+
+#[test]
 fn mega_image_paths_are_normalized_and_traversal_is_contained() {
     let temp = tempdir().unwrap();
     let images = temp.path().join("images");

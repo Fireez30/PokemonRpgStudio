@@ -34,6 +34,26 @@ const SPECIES_LIST_COMPACT_HEIGHT: f32 = 280.0;
 /// toolbar and list header, plus the compact top bar of the narrow layout.
 const SPECIES_LIST_HEIGHT_RESERVE: f32 = 260.0;
 
+/// Height of one row in the virtualized species list, excluding the item
+/// spacing [`ScrollArea::show_rows`] adds between rows. Each row is laid out
+/// in a fixed-height, clipped child UI, so varying content can never misalign
+/// the list. This leaves room for the row sprite plus its frame margins.
+const SPECIES_ROW_HEIGHT: f32 = 54.0;
+/// Row height when the window is too narrow for sprite, name and type badges
+/// on one line; the badges move to a second line below them.
+const SPECIES_ROW_HEIGHT_NARROW: f32 = 82.0;
+/// Below this available width a species row puts its type badges on a second
+/// line instead of clipping them at the row's right edge. Calibrated so the
+/// longest real species names (36 characters) still fit next to their sprite
+/// and two type badges on one line above the threshold.
+const SPECIES_ROW_WRAP_WIDTH: f32 = 560.0;
+/// Sprite edge length inside a species row.
+const SPECIES_ROW_SPRITE_SIZE: f32 = 42.0;
+/// Decode width for list thumbnails. Rows draw sprites at 42 px, so 96 px
+/// stays crisp on HiDPI screens without paying for the 256 px texture the
+/// detail viewer uses.
+const SPECIES_ROW_DECODE_WIDTH: u32 = 96;
+
 /// Conversion accepted by [`PokedexPage::set_image_resolver`].
 ///
 /// Owned and `Arc` resolvers retain their identity. A borrowed resolver is
@@ -737,21 +757,7 @@ impl PokedexPage {
     }
 
     pub fn type_filter_options(&self) -> Vec<String> {
-        let mut options = vec![ALL_TYPES_FILTER.to_owned()];
-        for value in SheetRules::ALL_TYPES
-            .iter()
-            .copied()
-            .chain(self.data.type_chart.types.iter().map(String::as_str))
-            .chain(
-                self.data
-                    .pokemon
-                    .iter()
-                    .flat_map(|species| species.pokemon_types.iter().map(String::as_str)),
-            )
-        {
-            push_unique(&mut options, value.trim());
-        }
-        options
+        type_filter_options_for(&self.data)
     }
 
     /// Species matching both the text query and optional type filter.
@@ -1285,6 +1291,27 @@ fn build_learnset_list(
         .collect()
 }
 
+/// All type filter choices: the "all" entry, the known types, and any type
+/// used by a loaded species. Built on demand (the toolbar only needs it while
+/// the dropdown is open) because scanning every species each frame is pure
+/// overhead on large data sets.
+fn type_filter_options_for(data: &GameData) -> Vec<String> {
+    let mut options = vec![ALL_TYPES_FILTER.to_owned()];
+    for value in SheetRules::ALL_TYPES
+        .iter()
+        .copied()
+        .chain(data.type_chart.types.iter().map(String::as_str))
+        .chain(
+            data.pokemon
+                .iter()
+                .flat_map(|species| species.pokemon_types.iter().map(String::as_str)),
+        )
+    {
+        push_unique(&mut options, value.trim());
+    }
+    options
+}
+
 fn push_unique(values: &mut Vec<String>, value: &str) {
     if value.is_empty()
         || values
@@ -1351,14 +1378,13 @@ fn render_page(page: &mut PokedexPage, ui: &mut Ui, cache: &mut ImageTextureCach
 
     let mut toolbar = ToolbarActions::default();
     {
-        let options = page.type_filter_options();
         let selected = page.selected_name.clone();
         let has_selection = page.selected_species().is_some();
         let editing = page.editor.is_some();
         let dirty = page.is_dirty();
         render_toolbar(
             ui,
-            &options,
+            &page.data,
             &mut page.search,
             &mut page.type_filter,
             selected.as_deref(),
@@ -1454,7 +1480,7 @@ fn render_page(page: &mut PokedexPage, ui: &mut Ui, cache: &mut ImageTextureCach
 #[allow(clippy::too_many_arguments)]
 fn render_toolbar(
     ui: &mut Ui,
-    options: &[String],
+    data: &GameData,
     search: &mut String,
     type_filter: &mut String,
     selected_name: Option<&str>,
@@ -1486,9 +1512,11 @@ fn render_toolbar(
             .selected_text(selected_filter)
             .width(154.0)
             .show_ui(ui, |ui| {
-                for option in options {
+                // The popup content only runs while the dropdown is open, so
+                // scanning every species for types costs nothing per frame.
+                for option in type_filter_options_for(data) {
                     if ui
-                        .selectable_label(option == type_filter, option.as_str())
+                        .selectable_label(option == *type_filter, option.as_str())
                         .clicked()
                     {
                         *type_filter = option.clone();
@@ -1574,37 +1602,130 @@ fn render_browser(
     } else {
         inner_scroll_max_height(ui, SPECIES_LIST_HEIGHT_RESERVE, SPECIES_LIST_COMPACT_HEIGHT)
     };
+    // Only the visible rows are built each frame. With thousands of species a
+    // plain ScrollArea laid out every row — and decoded every sprite — on
+    // every frame, which made this page unusable. `show_rows` virtualizes the
+    // list and `species_row` keeps every row exactly `row_height` tall.
+    let narrow = ui.available_width() < SPECIES_ROW_WRAP_WIDTH;
+    let row_height = if narrow {
+        SPECIES_ROW_HEIGHT_NARROW
+    } else {
+        SPECIES_ROW_HEIGHT
+    };
     ScrollArea::vertical()
         .id_salt("pokedex_species_results")
         .max_height(list_max_height)
-        .show(ui, |ui| {
-            for species in matches {
+        .show_rows(ui, row_height, matches.len(), |ui, visible| {
+            for index in visible {
+                let species = matches[index];
                 let active = selected_name.is_some_and(|name| names_equal(name, &species.name));
-                let response = ui
-                    .horizontal_wrapped(|ui| {
-                        // Only resolved sprites get a thumbnail; misses stay
-                        // quiet in the list and are explained in the detail area.
-                        if resolver
-                            .and_then(|images| images.resolve_default(&species.name))
-                            .is_some()
-                        {
-                            let _ = show_sprite(ui, cache, resolver, species, false, 42.0);
-                        }
-                        let response = ui.add(
-                            egui::Button::new(RichText::new(species.display_name()).strong())
-                                .selected(active)
-                                .min_size(vec2(170.0, 32.0)),
-                        );
-                        type_badges(ui, &species.pokemon_types);
-                        response
-                    })
-                    .inner;
+                let response = species_row(ui, cache, resolver, species, active, narrow, index);
                 if response.clicked() {
                     actions.open = Some(species.name.clone());
                 }
-                ui.separator();
             }
         });
+}
+
+/// Build one row of the virtualized species list and return its button
+/// response.
+///
+/// The row is laid out in a fixed-height child UI clipped to its own rect,
+/// and the parent cursor is advanced by exactly that rect up front. No matter
+/// how tall the content wants to be (sprite present or not, one or two type
+/// badges, long names), rows can never overlap or drift out of the uniform
+/// grid [`ScrollArea::show_rows`] assumes.
+#[allow(clippy::too_many_arguments)]
+fn species_row(
+    ui: &mut Ui,
+    cache: &mut ImageTextureCache,
+    resolver: Option<&ImageResolver>,
+    species: &PokemonSpecies,
+    active: bool,
+    narrow: bool,
+    index: usize,
+) -> egui::Response {
+    let row_height = if narrow {
+        SPECIES_ROW_HEIGHT_NARROW
+    } else {
+        SPECIES_ROW_HEIGHT
+    };
+    let row_rect = egui::Rect::from_min_size(
+        ui.next_widget_position(),
+        vec2(ui.available_width(), row_height),
+    );
+    // Reserve exactly one row of space before building any content.
+    ui.advance_cursor_after_rect(row_rect);
+
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            // A stable, position-derived id keeps widget state (hover,
+            // clicks) attached to the same row when the list scrolls.
+            .scope_id(egui::Id::unique((
+                "pokedex_species_row",
+                index,
+                species.name.as_str(),
+            )))
+            .max_rect(row_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    row_ui.shrink_clip_rect(row_rect);
+
+    let button = if narrow {
+        let line = row_ui.horizontal(|ui| species_row_button(ui, cache, resolver, species, active));
+        row_ui.horizontal(|ui| {
+            type_badges(ui, &species.pokemon_types);
+        });
+        line.inner
+    } else {
+        row_ui
+            .horizontal(|ui| {
+                let button = species_row_button(ui, cache, resolver, species, active);
+                type_badges(ui, &species.pokemon_types);
+                button
+            })
+            .inner
+    };
+
+    // Row separator, painted inside the row's own rect: a Separator widget
+    // would add style-dependent layout height and break the uniform grid.
+    let stroke = row_ui.visuals().widgets.noninteractive.bg_stroke;
+    row_ui
+        .painter()
+        .hline(row_rect.x_range(), row_rect.bottom() - stroke.width, stroke);
+
+    button
+}
+
+/// Sprite thumbnail and name button of one species row.
+fn species_row_button(
+    ui: &mut Ui,
+    cache: &mut ImageTextureCache,
+    resolver: Option<&ImageResolver>,
+    species: &PokemonSpecies,
+    active: bool,
+) -> egui::Response {
+    // Only resolved sprites get a thumbnail; misses stay quiet in the list
+    // and are explained in the detail area.
+    if resolver
+        .and_then(|images| images.resolve_default(&species.name))
+        .is_some()
+    {
+        let _ = show_sprite(
+            ui,
+            cache,
+            resolver,
+            species,
+            false,
+            SPECIES_ROW_SPRITE_SIZE,
+            SPECIES_ROW_DECODE_WIDTH,
+        );
+    }
+    ui.add(
+        egui::Button::new(RichText::new(species.display_name()).strong())
+            .selected(active)
+            .min_size(vec2(170.0, 32.0)),
+    )
 }
 
 fn filtered_species_for<'a>(
@@ -1701,6 +1822,7 @@ fn show_sprite(
     species: &PokemonSpecies,
     mega: bool,
     size: f32,
+    decode_width: u32,
 ) -> Option<String> {
     let path = sprite_path(resolver, species, mega);
     let colors = context_palette(ui.ctx());
@@ -1713,7 +1835,7 @@ fn show_sprite(
         .show(ui, |ui| {
             ui.allocate_ui(vec2(size, size), |ui| {
                 ui.centered_and_justified(|ui| match path {
-                    Some(path) => match cache.get(ui.ctx(), path, DEFAULT_DECODE_WIDTH) {
+                    Some(path) => match cache.get(ui.ctx(), path, decode_width) {
                         Ok(texture) => {
                             let _ = ui.add(
                                 egui::Image::from_texture(&texture)
@@ -1776,7 +1898,15 @@ fn render_viewer(
     let mut sprite_error = None;
     section(ui, "Species", |ui| {
         ui.horizontal_wrapped(|ui| {
-            sprite_error = show_sprite(ui, cache, resolver, species, false, 132.0);
+            sprite_error = show_sprite(
+                ui,
+                cache,
+                resolver,
+                species,
+                false,
+                132.0,
+                DEFAULT_DECODE_WIDTH,
+            );
             ui.vertical(|ui| {
                 ui.label(RichText::new(species.display_name()).size(26.0).strong());
                 if species.display_name() != species.name {
@@ -1808,7 +1938,7 @@ fn render_viewer(
         // placeholder unexplained.
         if sprite_path(resolver, species, false).is_none()
             && let Some(resolver) = resolver
-            && ImageResolver::count_images(resolver.images_dir()) == 0
+            && resolver.image_count() == 0
         {
             ui.add_space(SPACING_SM);
             ui.add(
@@ -2198,7 +2328,15 @@ fn render_mega(
     section(ui, &format!("Mega {}", species.display_name()), |ui| {
         let mut sprite_error = None;
         ui.horizontal_wrapped(|ui| {
-            sprite_error = show_sprite(ui, cache, resolver, species, true, 110.0);
+            sprite_error = show_sprite(
+                ui,
+                cache,
+                resolver,
+                species,
+                true,
+                110.0,
+                DEFAULT_DECODE_WIDTH,
+            );
             ui.vertical(|ui| {
                 let mut types: Vec<String> = mega
                     .types
@@ -3295,5 +3433,287 @@ mod tests {
         assert_eq!(stat_bar_fraction(26, 26.0), 1.0);
         assert_eq!(stat_bar_fraction(13, 26.0), 0.5);
         assert_eq!(stat_bar_fraction(99, 26.0), 1.0, "bars clamp at full");
+    }
+
+    /// Build a page with `total` species, each with a real sprite file, and a
+    /// resolver pointed at them. Used by the list performance regression tests.
+    fn page_with_many_species(total: usize) -> (tempfile::TempDir, PokedexPage) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut pokemon = Vec::with_capacity(total);
+        for index in 0..total {
+            let name = format!("species{index:04}");
+            image::RgbaImage::from_pixel(96, 96, image::Rgba([20, 40, 60, 255]))
+                .save(directory.path().join(format!("{name}.png")))
+                .expect("sprite");
+            let types: &[&str] = if index % 2 == 0 {
+                &["Electric"]
+            } else {
+                &["Grass", "Poison"]
+            };
+            pokemon.push(species(&name, types));
+        }
+        let mut page = PokedexPage::new();
+        page.set_data(GameData::from_lists(pokemon, vec![], vec![]));
+        page.set_image_resolver(ImageResolver::new(directory.path()));
+        (directory, page)
+    }
+
+    fn window_input(width: f32, height: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..egui::RawInput::default()
+        }
+    }
+
+    /// Regression test for the "pokedex is extremely slow" bug: the species
+    /// list used to lay out every row and decode every sprite on every frame.
+    /// A 500-species list in an 800 px window must only ever decode the handful
+    /// of rows that are actually visible.
+    #[test]
+    fn large_species_list_only_decodes_visible_rows() {
+        let (_directory, mut page) = page_with_many_species(500);
+        let context = Context::default();
+
+        let output = context.run_ui(window_input(1200.0, 800.0), |ui| page.ui(ui));
+        output.drop_without_applying_deltas();
+        let decoded = page.image_cache().len();
+        assert!(
+            decoded > 0,
+            "visible rows with sprites should decode their thumbnails"
+        );
+        assert!(
+            decoded <= 32,
+            "only visible rows may be decoded, got {decoded} of 500 species"
+        );
+
+        // A second frame must not decode anything new.
+        let output = context.run_ui(window_input(1200.0, 800.0), |ui| page.ui(ui));
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            page.image_cache().len(),
+            decoded,
+            "warm frame decodes nothing"
+        );
+    }
+
+    /// Scrolling must decode newly visible rows on demand, never the whole
+    /// list at once.
+    #[test]
+    fn scrolling_the_species_list_decodes_rows_on_demand() {
+        let (_directory, mut page) = page_with_many_species(500);
+        let context = Context::default();
+
+        let output = context.run_ui(window_input(1200.0, 800.0), |ui| page.ui(ui));
+        output.drop_without_applying_deltas();
+        let initial = page.image_cache().len();
+
+        // Pointer over the species list (below the heading and toolbar), then
+        // wheel down a few times. Smooth scrolling may spread the delta over
+        // several passes, so scroll across multiple passes.
+        for _ in 0..6 {
+            let mut input = window_input(1200.0, 800.0);
+            input
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -240.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::default(),
+            });
+            let output = context.run_ui(input, |ui| page.ui(ui));
+            output.drop_without_applying_deltas();
+        }
+
+        let after = page.image_cache().len();
+        assert!(
+            after > initial,
+            "scrolling should reveal and decode new rows ({initial} -> {after})"
+        );
+        assert!(
+            after <= initial + 64,
+            "scrolling must stay on demand, decoded {after} textures in total"
+        );
+        assert!(after < 500, "the whole list must never decode at once");
+    }
+
+    /// The fixed row heights must fit the tallest possible row content,
+    /// otherwise the row clip would cut off sprites or type badges.
+    #[test]
+    fn species_row_content_fits_the_fixed_row_height() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let long_name = "pikachu-with-a-very-long-form-name-that-keeps-going";
+        for name in ["pikachu", long_name] {
+            image::RgbaImage::from_pixel(96, 96, image::Rgba([20, 40, 60, 255]))
+                .save(directory.path().join(format!("{name}.png")))
+                .expect("sprite");
+        }
+        let resolver = ImageResolver::new(directory.path());
+
+        // (name, types, resolver present) — "raichu" has no sprite file, so it
+        // covers the resolved-miss path; `false` covers the no-resolver path.
+        for (name, types, with_resolver) in [
+            ("pikachu", &["Electric"][..], true),
+            ("pikachu", &["Electric", "Steel"][..], true),
+            ("raichu", &["Electric"][..], true),
+            (long_name, &["Electric", "Steel"][..], true),
+            (long_name, &["Electric"][..], false),
+        ] {
+            let species = species(name, types);
+            let resolver = with_resolver.then_some(&resolver);
+            egui::__run_test_ui(|ui| {
+                ui.set_max_width(1000.0);
+                let mut cache = ImageTextureCache::new();
+
+                // Wide layout: sprite, button and badges on one line.
+                let wide = ui.horizontal(|ui| {
+                    let _ = species_row_button(ui, &mut cache, resolver, &species, false);
+                    type_badges(ui, &species.pokemon_types);
+                });
+                assert!(
+                    wide.response.rect.height() <= SPECIES_ROW_HEIGHT + 0.01,
+                    "wide row content for {name:?} is {} px, row height is {SPECIES_ROW_HEIGHT}",
+                    wide.response.rect.height()
+                );
+
+                // Narrow layout: badges wrap to a second line.
+                let narrow = ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let _ = species_row_button(ui, &mut cache, resolver, &species, false);
+                    });
+                    ui.horizontal(|ui| {
+                        type_badges(ui, &species.pokemon_types);
+                    });
+                });
+                assert!(
+                    narrow.response.rect.height() <= SPECIES_ROW_HEIGHT_NARROW + 0.01,
+                    "narrow row content for {name:?} is {} px, row height is {SPECIES_ROW_HEIGHT_NARROW}",
+                    narrow.response.rect.height()
+                );
+            });
+        }
+    }
+
+    /// The one-line row layout must fit the widest real species row (longest
+    /// shipped name plus sprite and two type badges) above the wrap threshold,
+    /// otherwise badges would be clipped instead of wrapped. Uses `run_ui`
+    /// rather than `__run_test_ui` because the latter loads no fonts.
+    #[test]
+    fn wrap_threshold_fits_the_longest_real_species_row_on_one_line() {
+        // 36 characters: the longest name in the shipped pokemon.json.
+        let long_name = "zamazenta hero of many battles forme";
+        let directory = tempfile::tempdir().expect("tempdir");
+        image::RgbaImage::from_pixel(96, 96, image::Rgba([20, 40, 60, 255]))
+            .save(
+                directory
+                    .path()
+                    .join(ImageResolver::website_image_name(long_name)),
+            )
+            .expect("sprite");
+        let resolver = ImageResolver::new(directory.path());
+        let species = species(long_name, &["Fighting", "Steel"]);
+        let context = Context::default();
+        let mut row_width = 0.0f32;
+
+        let output = context.run_ui(window_input(1200.0, 800.0), |ui| {
+            let mut cache = ImageTextureCache::new();
+            let line = ui.horizontal(|ui| {
+                let _ = species_row_button(ui, &mut cache, Some(&resolver), &species, false);
+                type_badges(ui, &species.pokemon_types);
+            });
+            row_width = line.response.rect.width();
+        });
+        output.drop_without_applying_deltas();
+
+        assert!(
+            row_width > 0.0,
+            "the row should contain a sprite, button and badges"
+        );
+        assert!(
+            row_width <= SPECIES_ROW_WRAP_WIDTH,
+            "widest real row is {row_width} px but the wrap threshold is {SPECIES_ROW_WRAP_WIDTH}; badges would clip"
+        );
+    }
+
+    /// Rows in the virtualized list must advance by exactly one row pitch and
+    /// paint one separator each, so rows can never overlap or drift.
+    #[test]
+    fn virtualized_rows_keep_a_uniform_pitch_and_one_separator_each() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let species_list: Vec<PokemonSpecies> = (0..40)
+            .map(|index| {
+                let name = format!("species{index:04}");
+                image::RgbaImage::from_pixel(96, 96, image::Rgba([20, 40, 60, 255]))
+                    .save(directory.path().join(format!("{name}.png")))
+                    .expect("sprite");
+                species(&name, &["Electric"])
+            })
+            .collect();
+        let resolver = ImageResolver::new(directory.path());
+        let context = Context::default();
+        let mut button_tops = Vec::new();
+        let mut pitch = 0.0f32;
+        let mut separator_stroke = egui::Stroke::NONE;
+
+        // A tall window shows every row, so the whole list is built once.
+        let output = context.run_ui(window_input(1200.0, 4000.0), |ui| {
+            pitch = SPECIES_ROW_HEIGHT + ui.spacing().item_spacing.y;
+            separator_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            let mut cache = ImageTextureCache::new();
+            ScrollArea::vertical().show_rows(
+                ui,
+                SPECIES_ROW_HEIGHT,
+                species_list.len(),
+                |ui, visible| {
+                    for index in visible {
+                        let response = species_row(
+                            ui,
+                            &mut cache,
+                            Some(&resolver),
+                            &species_list[index],
+                            false,
+                            false,
+                            index,
+                        );
+                        button_tops.push(response.rect.top());
+                    }
+                },
+            );
+        });
+
+        assert_eq!(button_tops.len(), 40, "all rows render in a tall window");
+        for pair in button_tops.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(
+                (delta - pitch).abs() < 0.6,
+                "row pitch drifted: expected {pitch}, got {delta}"
+            );
+        }
+
+        // One painted separator line per row, sitting on the same grid.
+        let mut line_ys: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke } => (*stroke == separator_stroke
+                    && (points[0].y - points[1].y).abs() < 0.01)
+                    .then_some(points[0].y),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        line_ys.sort_by(f32::total_cmp);
+        assert_eq!(line_ys.len(), 40, "one separator per species row");
+        for pair in line_ys.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(
+                (delta - pitch).abs() < 0.6,
+                "separator lines must sit on the row grid: delta {delta} vs pitch {pitch}"
+            );
+        }
     }
 }
