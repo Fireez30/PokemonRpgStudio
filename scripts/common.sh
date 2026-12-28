@@ -121,6 +121,9 @@ resolve_arch() {
     esac
 }
 
+# Stable game-data source, deliberately outside dist/: builds copy these files
+# into each versioned package's DefaultData/. Edit your data here, never inside
+# dist/ — package folders are deleted and regenerated on every build.
 locate_game_data() {
     GAME_DATA_DIR="${POKEMON_DATA_DIR:-$PROJECT_ROOT/pokemon_data}"
     GAME_IMAGES_DIR="${POKEMON_IMAGES_DIR:-$PROJECT_ROOT/pokemon_images}"
@@ -135,10 +138,38 @@ warn_if_game_data_missing() {
     done
     [[ -d "$GAME_IMAGES_DIR" ]] || missing+=("$GAME_IMAGES_DIR")
     if [[ ${#missing[@]} -gt 0 ]]; then
-        warn "Optional game data is absent or incomplete (${missing[*]}). Setup will continue; packaging will include available files only. Set POKEMON_DATA_DIR and POKEMON_IMAGES_DIR to override the locations."
+        warn "Optional game data is absent or incomplete (${missing[*]}). Setup will continue; packaging will include available files only. Add your data to these stable source folders (override with POKEMON_DATA_DIR and POKEMON_IMAGES_DIR); files inside dist/ are regenerated on every build."
     else
-        ok "Game data found in $GAME_DATA_DIR and $GAME_IMAGES_DIR"
+        ok "Game data found in the stable source folders $GAME_DATA_DIR and $GAME_IMAGES_DIR"
     fi
+}
+
+# Refuses to delete a packaged DefaultData holding edits that are not in the
+# stable source folders: the package folder is about to be regenerated, so such
+# edits would be lost. Move them to pokemon_data/ + pokemon_images/ first, or
+# delete the packaged DefaultData manually to discard them.
+guard_packaged_data_edits() {
+    local package_dir="${1:?}" defaults="$1/DefaultData"
+    [[ -d "$defaults" ]] || return 0
+    locate_game_data
+    local edited=() f image name
+    for f in pokemon.json moves.json abilities.json type_chart.json; do
+        [[ -f "$defaults/$f" ]] || continue
+        if [[ ! -f "$GAME_DATA_DIR/$f" ]] || ! cmp -s "$defaults/$f" "$GAME_DATA_DIR/$f"; then
+            edited+=("$f")
+        fi
+    done
+    if [[ -d "$defaults/images" ]]; then
+        while IFS= read -r -d '' image; do
+            name="$(basename "$image")"
+            if [[ ! -f "$GAME_IMAGES_DIR/$name" ]] || ! cmp -s "$image" "$GAME_IMAGES_DIR/$name"; then
+                edited+=("images/$name")
+            fi
+        done < <(find "$defaults/images" -maxdepth 1 -type f -print0)
+    fi
+    [[ ${#edited[@]} -eq 0 ]] && return 0
+    die "Packaged DefaultData in $(basename "$package_dir") contains files that differ from the stable source (${edited[*]}).
+Move these edits to $GAME_DATA_DIR and $GAME_IMAGES_DIR to keep them (package folders are regenerated on every build), or delete $defaults manually to discard them, then rerun."
 }
 
 # Deletes a file or directory only when its resolved path is strictly inside dist/.

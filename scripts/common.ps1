@@ -112,10 +112,50 @@ function Require-Rust {
     }
 }
 
+# Stable game-data source, deliberately outside dist: builds copy these files
+# into each versioned package's DefaultData. Edit your data here, never inside
+# dist - package folders are deleted and regenerated on every build.
 function Get-GameDataPaths {
     $data = if ($env:POKEMON_DATA_DIR) { $env:POKEMON_DATA_DIR } else { Join-Path $ProjectRoot 'pokemon_data' }
     $images = if ($env:POKEMON_IMAGES_DIR) { $env:POKEMON_IMAGES_DIR } else { Join-Path $ProjectRoot 'pokemon_images' }
     return @{ Data = $data; Images = $images }
+}
+
+# Refuses to delete a packaged DefaultData holding edits that are not in the
+# stable source folders: the package folder is about to be regenerated, so such
+# edits would be lost. Move them to pokemon_data + pokemon_images first, or
+# delete the packaged DefaultData manually to discard them.
+function Protect-PackagedDataEdits([string]$PackageDir) {
+    $defaults = Join-Path $PackageDir 'DefaultData'
+    if (-not (Test-Path -LiteralPath $defaults -PathType Container)) { return }
+    $paths = Get-GameDataPaths
+    $edited = @()
+    foreach ($f in 'pokemon.json', 'moves.json', 'abilities.json', 'type_chart.json') {
+        $packaged = Join-Path $defaults $f
+        if (-not (Test-Path -LiteralPath $packaged -PathType Leaf)) { continue }
+        $source = Join-Path $paths.Data $f
+        $differs = -not (Test-Path -LiteralPath $source -PathType Leaf)
+        if (-not $differs) {
+            $differs = (Get-FileHash -LiteralPath $packaged -Algorithm SHA256).Hash -ne
+                (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+        }
+        if ($differs) { $edited += $f }
+    }
+    $packagedImages = Join-Path $defaults 'images'
+    if (Test-Path -LiteralPath $packagedImages -PathType Container) {
+        foreach ($image in @(Get-ChildItem -LiteralPath $packagedImages -File)) {
+            $source = Join-Path $paths.Images $image.Name
+            $differs = -not (Test-Path -LiteralPath $source -PathType Leaf)
+            if (-not $differs) {
+                $differs = (Get-FileHash -LiteralPath $image.FullName -Algorithm SHA256).Hash -ne
+                    (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+            }
+            if ($differs) { $edited += "images/$($image.Name)" }
+        }
+    }
+    if ($edited.Count -gt 0) {
+        Fail "Packaged DefaultData in $(Split-Path $PackageDir -Leaf) contains files that differ from the stable source ($($edited -join ', ')). Move these edits to $($paths.Data) and $($paths.Images) to keep them (package folders are regenerated on every build), or delete $defaults manually to discard them, then rerun."
+    }
 }
 
 # Deletes a file or directory only when its full path is strictly inside dist.

@@ -124,7 +124,7 @@ function Copy-GameData([string]$PackageDir, [hashtable]$Paths) {
     }
 
     if ($copied -eq 0) {
-        Write-Warn "No optional game data files found; packaging without DefaultData. Expected data at $dataDir and images at $imagesDir; set POKEMON_DATA_DIR or POKEMON_IMAGES_DIR to include them."
+        Write-Warn "No optional game data files found; packaging without DefaultData. Add your data to the stable source folders $dataDir and $imagesDir (override with POKEMON_DATA_DIR or POKEMON_IMAGES_DIR); files inside dist are regenerated on every build."
         if (Test-Path -LiteralPath $defaults) { Remove-DistPath $defaults }
         return
     }
@@ -133,11 +133,12 @@ function Copy-GameData([string]$PackageDir, [hashtable]$Paths) {
     }
 
     Write-DataVersion $PackageDir
-    Write-Ok 'DefaultData included with SHA-256 hashes in data-version.txt'
+    Write-Ok "DefaultData copied from the stable source ($dataDir, $imagesDir) with SHA-256 hashes in data-version.txt"
 }
 
 $winDir = Join-Path $DistDir "$AppName-$AppVersion-win-$Arch"
 Write-Info "Assembling $(Split-Path $winDir -Leaf)"
+Protect-PackagedDataEdits $winDir
 Remove-DistPath $winDir
 New-Item -ItemType Directory -Force -Path $winDir | Out-Null
 Copy-Item -LiteralPath $binary -Destination (Join-Path $winDir "$AppName.exe")

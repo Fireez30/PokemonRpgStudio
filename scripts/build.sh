@@ -40,7 +40,9 @@ has_target() {
     return 1
 }
 
-# Copies whatever optional defaults are available; missing data never fails a compile.
+# Copies whatever optional defaults are available from the stable source folders
+# (pokemon_data/ + pokemon_images/, see locate_game_data in common.sh); missing
+# data never fails a compile.
 package_game_data() {
     local package_dir="$1"
     local defaults="$package_dir/DefaultData"
@@ -77,7 +79,7 @@ package_game_data() {
     fi
 
     if [[ $copied -eq 0 ]]; then
-        warn "No optional game data files found; packaging without DefaultData. Expected data at $GAME_DATA_DIR and images at $GAME_IMAGES_DIR; set POKEMON_DATA_DIR or POKEMON_IMAGES_DIR to include them."
+        warn "No optional game data files found; packaging without DefaultData. Add your data to the stable source folders $GAME_DATA_DIR and $GAME_IMAGES_DIR (override with POKEMON_DATA_DIR or POKEMON_IMAGES_DIR); files inside dist/ are regenerated on every build."
         if [[ -e "$defaults" ]]; then clean_dist_path "$defaults"; fi
         return 0
     fi
@@ -86,7 +88,7 @@ package_game_data() {
     fi
 
     write_data_version "$package_dir"
-    ok "DefaultData included with SHA-256 hashes in data-version.txt"
+    ok "DefaultData copied from the stable source ($GAME_DATA_DIR, $GAME_IMAGES_DIR) with SHA-256 hashes in data-version.txt"
 }
 
 require_rust
@@ -127,6 +129,7 @@ BINARY="$TARGET_DIR/$PROFILE_DIR/$APP_NAME"
 LINUX_DIR="$DIST_DIR/$APP_NAME-$APP_VERSION-linux-$PACKAGE_ARCH"
 if has_target linux || has_target appimage; then
     info "Assembling $(basename "$LINUX_DIR")"
+    guard_packaged_data_edits "$LINUX_DIR"
     clean_dist_path "$LINUX_DIR"
     mkdir -p "$LINUX_DIR"
     cp "$BINARY" "$LINUX_DIR/$APP_NAME"
