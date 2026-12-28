@@ -20,10 +20,19 @@ use pokemon_rpg_studio_core::models::{
 use pokemon_rpg_studio_core::rules::{MegaInfo, PokedexHelpers, SheetRules, TypeChart};
 
 use crate::services::{DEFAULT_DECODE_WIDTH, ImageTextureCache};
-use crate::theme::{CARD_CORNER_RADIUS, SPACING_MD, SPACING_SM, context_palette};
+use crate::theme::{
+    CARD_CORNER_RADIUS, SPACING_MD, SPACING_SM, context_palette, inner_scroll_max_height,
+};
 use crate::widgets::{card, class_badge, labeled_text_field, section, type_badge, type_badges};
 
 pub const ALL_TYPES_FILTER: &str = "All types";
+
+/// Height of the species list while a species is open, keeping the viewer
+/// directly below it visible.
+const SPECIES_LIST_COMPACT_HEIGHT: f32 = 280.0;
+/// Vertical budget above the species list while browsing: page heading,
+/// toolbar and list header, plus the compact top bar of the narrow layout.
+const SPECIES_LIST_HEIGHT_RESERVE: f32 = 260.0;
 
 /// Conversion accepted by [`PokedexPage::set_image_resolver`].
 ///
@@ -1557,9 +1566,17 @@ fn render_browser(
         return;
     }
 
+    // While browsing (no species open) the list fills the window instead of
+    // leaving the space below it empty; with a species open the list stays
+    // compact so the viewer directly below remains visible.
+    let list_max_height = if selected_name.is_some() {
+        SPECIES_LIST_COMPACT_HEIGHT
+    } else {
+        inner_scroll_max_height(ui, SPECIES_LIST_HEIGHT_RESERVE, SPECIES_LIST_COMPACT_HEIGHT)
+    };
     ScrollArea::vertical()
         .id_salt("pokedex_species_results")
-        .max_height(280.0)
+        .max_height(list_max_height)
         .show(ui, |ui| {
             for species in matches {
                 let active = selected_name.is_some_and(|name| names_equal(name, &species.name));
@@ -1718,7 +1735,7 @@ fn show_sprite(
                     },
                     None => {
                         ui.label(RichText::new("◉").size((size * 0.35).max(18.0)).weak());
-                        ui.label(
+                        let label = ui.label(
                             RichText::new(if resolver.is_some() {
                                 "No sprite found"
                             } else {
@@ -1727,6 +1744,13 @@ fn show_sprite(
                             .small()
                             .weak(),
                         );
+                        if let Some(resolver) = resolver {
+                            label.on_hover_text(format!(
+                                "No image matching “{}” in {}. Sprites are named after the species (e.g. pikachu.png).",
+                                species.name,
+                                resolver.images_dir().display()
+                            ));
+                        }
                     }
                 });
             });
@@ -1777,6 +1801,26 @@ fn render_viewer(
             ui.colored_label(
                 context_palette(ui.ctx()).error,
                 format!("Sprite could not be loaded: {error}"),
+            );
+        }
+        // When no sprite resolved and the images folder holds no sprites at
+        // all, explain where sprites are expected instead of leaving the
+        // placeholder unexplained.
+        if sprite_path(resolver, species, false).is_none()
+            && let Some(resolver) = resolver
+            && ImageResolver::count_images(resolver.images_dir()) == 0
+        {
+            ui.add_space(SPACING_SM);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "No sprites are installed in {}. Add images named after each species (e.g. pikachu.png), or install them from Settings.",
+                        resolver.images_dir().display()
+                    ))
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
             );
         }
     });
@@ -1865,9 +1909,33 @@ fn render_multiplier_group(ui: &mut Ui, title: &str, rows: &[(String, f64)], col
     ui.add_space(SPACING_SM);
 }
 
+/// Base scale for the stat bars, matching the reference application: a stat
+/// of 20 fills the bar. The loaded data ranges mostly from 2 to 15, so a
+/// fixed 0–100 scale left every bar nearly empty.
+pub const STAT_BAR_BASE_MAX: f32 = 20.0;
+
+/// Bar scale for one species: the base maximum, extended to the species'
+/// own highest stat when it exceeds the base so exceptional stats stay
+/// distinguishable instead of every bar pinning at full.
+pub fn stat_bar_max(species: &PokemonSpecies) -> f32 {
+    let highest = Stat::ALL
+        .into_iter()
+        .map(|stat| species.base_stat(stat))
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    (highest as f32).max(STAT_BAR_BASE_MAX)
+}
+
+/// Fill fraction of one stat bar; negative (unknown) stats show as empty.
+pub fn stat_bar_fraction(value: i32, max: f32) -> f32 {
+    (value.max(0) as f32 / max).clamp(0.0, 1.0)
+}
+
 fn render_stats(ui: &mut Ui, species: &PokemonSpecies) {
     section(ui, "Base stats", |ui| {
         let colors = context_palette(ui.ctx());
+        let bar_max = stat_bar_max(species);
         egui::Grid::new("pokedex_base_stats")
             .num_columns(3)
             .striped(true)
@@ -1876,7 +1944,7 @@ fn render_stats(ui: &mut Ui, species: &PokemonSpecies) {
                     let value = species.base_stat(stat);
                     ui.label(stat_label(stat));
                     ui.add(
-                        egui::ProgressBar::new(value.max(0) as f32 / 100.0)
+                        egui::ProgressBar::new(stat_bar_fraction(value, bar_max))
                             .desired_width(150.0)
                             .desired_height(12.0)
                             .fill(colors.accent),
@@ -1885,11 +1953,18 @@ fn render_stats(ui: &mut Ui, species: &PokemonSpecies) {
                     ui.end_row();
                 }
             });
-        ui.label(
-            RichText::new("Bars show 0–100; the numeric value is the source data.")
-                .small()
-                .weak(),
-        );
+        let caption = if bar_max > STAT_BAR_BASE_MAX {
+            format!(
+                "Bars scale to this species' highest stat ({}); the numeric value is the source data.",
+                bar_max as i32
+            )
+        } else {
+            format!(
+                "Bars show 0–{}; the numeric value is the source data.",
+                STAT_BAR_BASE_MAX as i32
+            )
+        };
+        ui.label(RichText::new(caption).small().weak());
     });
 }
 
@@ -3197,5 +3272,28 @@ mod tests {
                 "{type_name} was clipped in a narrow cell: narrow={narrow:?}, wide={wide:?}"
             );
         }
+    }
+
+    #[test]
+    fn stat_bars_use_reference_scale_and_extend_for_exceptional_species() {
+        let mut typical = species("typical", &["Normal"]);
+        typical.stat_hp = 5;
+        typical.stat_atk = 10;
+        typical.stat_def = 20;
+        typical.stat_sp_atk = 0;
+        typical.stat_sp_def = -1;
+        typical.stat_spd = 7;
+        assert_eq!(stat_bar_max(&typical), STAT_BAR_BASE_MAX);
+        assert_eq!(stat_bar_fraction(10, STAT_BAR_BASE_MAX), 0.5);
+        assert_eq!(stat_bar_fraction(20, STAT_BAR_BASE_MAX), 1.0);
+        assert_eq!(stat_bar_fraction(-1, STAT_BAR_BASE_MAX), 0.0);
+
+        // A species whose highest stat exceeds the base scale extends it, so
+        // its bars stay distinguishable instead of all pinning at full.
+        typical.stat_spd = 26;
+        assert_eq!(stat_bar_max(&typical), 26.0);
+        assert_eq!(stat_bar_fraction(26, 26.0), 1.0);
+        assert_eq!(stat_bar_fraction(13, 26.0), 0.5);
+        assert_eq!(stat_bar_fraction(99, 26.0), 1.0, "bars clamp at full");
     }
 }

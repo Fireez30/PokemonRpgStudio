@@ -2,7 +2,7 @@
 
 use egui::{
     Color32, Context, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle, Theme,
-    ThemePreference, Visuals,
+    ThemePreference, Ui, Visuals,
 };
 
 /// Small spacing unit used by cards and dense rows.
@@ -120,6 +120,22 @@ pub fn palette(theme: Theme) -> Palette {
 /// Return the palette for the context's currently resolved theme.
 pub fn context_palette(ctx: &Context) -> Palette {
     palette(ctx.theme())
+}
+
+/// Height budget for an inner scroll region (list, table, details pane) on a
+/// page hosted inside the shell's outer page `ScrollArea`.
+///
+/// Inside that outer scroll area `Ui::available_height` is unbounded, so inner
+/// regions cannot fill the window on their own and would otherwise need a
+/// fixed cap that wastes whatever space is free below them. This derives the
+/// cap from the visible window height instead: `reserve` accounts for the
+/// content stacked above the region (top bar, page heading, toolbars,
+/// filters) plus a little breathing room below, and `min` keeps the region
+/// usable on short windows. The outer page scroll still handles any overflow
+/// when the estimate is off.
+pub fn inner_scroll_max_height(ui: &Ui, reserve: f32, min: f32) -> f32 {
+    let window_height = ui.ctx().input(|input| input.viewport_rect()).height();
+    (window_height - reserve).clamp(min, 8_000.0)
 }
 
 /// Apply dark/light/system preference and consistent Studio styling.
@@ -413,5 +429,31 @@ mod tests {
             palette(Theme::Light).background
         );
         assert_eq!(ThemeMode::default(), ThemeMode::System);
+    }
+
+    #[test]
+    fn inner_scroll_max_height_tracks_the_window_and_respects_the_floor() {
+        for (window_height, reserve, min, expected) in [
+            (1_000.0, 280.0, 320.0, 720.0),
+            (1_600.0, 280.0, 320.0, 1_320.0),
+            (400.0, 280.0, 320.0, 320.0),
+        ] {
+            let context = Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1_200.0, window_height),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = context.run_ui(input, |ui| {
+                assert_eq!(
+                    inner_scroll_max_height(ui, reserve, min),
+                    expected,
+                    "window {window_height}"
+                );
+            });
+            output.drop_without_applying_deltas();
+        }
     }
 }

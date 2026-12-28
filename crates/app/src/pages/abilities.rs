@@ -9,15 +9,20 @@ use pokemon_rpg_studio_core::data::{AbilityFilter, AbilityHolder, GameCatalog, G
 use pokemon_rpg_studio_core::models::{AbilityData, AbilitySortKey, Formatting};
 
 use crate::services::copy_text;
-use crate::theme::{SPACING_SM, context_palette};
+use crate::theme::{SPACING_SM, context_palette, inner_scroll_max_height};
 use crate::widgets::{card, colored_badge, section};
 
 pub const ANY_OPTION: &str = "All";
 const DETAILS_BREAKPOINT: f32 = 1_000.0;
 const DETAILS_WIDTH: f32 = 400.0;
 const TABLE_MIN_WIDTH: f32 = 720.0;
-const TABLE_MAX_HEIGHT: f32 = 560.0;
-const DETAILS_MAX_HEIGHT: f32 = 620.0;
+/// Vertical budget above the table and details pane: top bar, page heading,
+/// filter row and table header, plus breathing room below. The pages live
+/// inside the shell's outer page scroll, so the height cap is derived from
+/// the window height to fill the space free below instead of a fixed value.
+const TABLE_HEIGHT_RESERVE: f32 = 280.0;
+/// Shortest the table and details pane may get on small windows.
+const TABLE_MIN_HEIGHT: f32 = 320.0;
 const HOLDER_TIER_ORDER: [&str; 4] = ["Base", "Advanced", "High", "Mega"];
 
 /// One visible ability, its normalized frequency, summary, and holder count.
@@ -521,6 +526,7 @@ fn draw_table(
     descending: bool,
     actions: &mut TableActions,
 ) {
+    let max_height = inner_scroll_max_height(ui, TABLE_HEIGHT_RESERVE, TABLE_MIN_HEIGHT);
     TableBuilder::new(ui)
         .id_salt("abilities_reference_table")
         .sense(Sense::click())
@@ -533,7 +539,7 @@ fn draw_table(
         .column(Column::exact(86.0).clip(true))
         .column(Column::exact(58.0).clip(true))
         .min_scrolled_height(200.0)
-        .max_scroll_height(TABLE_MAX_HEIGHT)
+        .max_scroll_height(max_height)
         .auto_shrink([false, true])
         .header(24.0, |mut header| {
             header.col(|ui| {
@@ -624,7 +630,11 @@ fn draw_details(
 ) {
     ScrollArea::vertical()
         .id_salt("abilities_details_scroll")
-        .max_height(DETAILS_MAX_HEIGHT)
+        .max_height(inner_scroll_max_height(
+            ui,
+            TABLE_HEIGHT_RESERVE,
+            TABLE_MIN_HEIGHT,
+        ))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let Some(row) = selected else {

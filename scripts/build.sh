@@ -71,7 +71,10 @@ package_game_data() {
             cp "$image" "$defaults/images/$(basename "$image")"
             copied=1
         done < <(
-            find "$GAME_IMAGES_DIR" -maxdepth 1 -type f \
+            # -L: the stable source folder may be a symlink (e.g. pokemon_images
+            # pointing at the website's image folder); plain find would not descend
+            # into it and silently package zero sprites.
+            find -L "$GAME_IMAGES_DIR" -maxdepth 1 -type f \
                 \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) -print0
         )
     else
