@@ -12,3 +12,6 @@ sheets_to_import/
 # Game data and sprites: local links to the website repository (not redistributed)
 pokemon_data
 pokemon_images
+
+# Local AI-agent briefing (personal, never pushed)
+/AGENTS.md
