@@ -4,6 +4,7 @@ pub mod settings;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use eframe::egui;
 use egui::{Align2, Context, Frame, Id, Margin, RichText, ScrollArea, Ui, Window};
@@ -17,6 +18,7 @@ use crate::navigation::{
     LayoutMode, MEDIUM_WIDTH, NARROW_WIDTH, NavigationState, PageId, RAIL_WIDTH, SIDEBAR_WIDTH,
     TOP_BAR_HEIGHT, TabId,
 };
+use crate::omarchy::{OmarchyMonitor, POLL_INTERVAL};
 use crate::pages::item_wiki::ShopScanReport;
 use crate::pages::pokedex::SpeciesEditRequest;
 use crate::pages::sheet_editor::{SheetCloseRequest, SheetSaveRequest};
@@ -36,7 +38,9 @@ use crate::services::{
     AppServices, AppServicesError, FileDialogOptions, FileDialogs, FileFilter, ImageTextureCache,
     TYPE_CHART_FILE,
 };
-use crate::theme::{ThemeMode, context_palette};
+use crate::theme::{
+    CustomTheme, ResolvedTheme, ThemeMode, apply_resolved, context_palette, resolve_theme,
+};
 use crate::widgets::{
     ConfirmationDialog, ConfirmationResult, NotificationCenter, NotificationKind,
     confirmation_overlay, notification_overlay, page_heading,
@@ -138,6 +142,8 @@ pub fn theme_mode_from_settings(value: &str) -> ThemeMode {
         ThemeMode::Light
     } else if value.trim().eq_ignore_ascii_case("system") {
         ThemeMode::System
+    } else if value.trim().eq_ignore_ascii_case("omarchy") {
+        ThemeMode::Omarchy
     } else {
         ThemeMode::Dark
     }
@@ -198,7 +204,8 @@ pub struct StudioApp {
     startup_error: Option<StartupError>,
     startup_status: String,
     confirmation_result: Option<ConfirmationResult>,
-    applied_theme: Option<ThemeMode>,
+    omarchy: Option<OmarchyMonitor>,
+    applied_theme: Option<ResolvedTheme>,
     last_layout: Option<LayoutMode>,
     /// Edge detector for the Item Wiki's activate-to-scan behavior.
     item_wiki_active: bool,
@@ -251,6 +258,7 @@ impl Default for StudioApp {
             startup_error: None,
             startup_status: String::new(),
             confirmation_result: None,
+            omarchy: None,
             applied_theme: None,
             last_layout: None,
             item_wiki_active: false,
@@ -263,7 +271,14 @@ impl StudioApp {
     /// Initialize the real application services and apply the loaded theme.
     /// Failures are held as startup state for the native recovery panel.
     pub fn new(ctx: &Context) -> Self {
-        Self::with_initialization(ctx, AppServices::initialize())
+        // Detection is deliberately limited to production startup. Tests and
+        // portable hosts inject an explicit monitor rooted in a temp folder.
+        let mut app = Self {
+            omarchy: OmarchyMonitor::detect(),
+            ..Self::default()
+        };
+        app.apply_initialization(ctx, AppServices::initialize());
+        app
     }
 
     /// Injectable initialization variant for tempdir tests and portable hosts.
@@ -300,7 +315,15 @@ impl StudioApp {
                         ));
                     return;
                 }
-                self.theme_mode = theme_mode_from_settings(&services.settings().theme);
+                let loaded_theme = theme_mode_from_settings(&services.settings().theme);
+                self.theme_mode = if loaded_theme == ThemeMode::Omarchy && !self.omarchy_available()
+                {
+                    // A settings file can move between desktops. Never leave a
+                    // non-Omarchy user with an unavailable selected mode.
+                    ThemeMode::System
+                } else {
+                    loaded_theme
+                };
                 let notice = data_seed_notice(&services);
                 let warnings = services.warnings().join("\n");
                 self.services = Some(services);
@@ -2764,16 +2787,66 @@ impl StudioApp {
         &self.startup_status
     }
 
+    fn omarchy_custom_theme(&self) -> Option<CustomTheme> {
+        self.omarchy.as_ref()?.current().map(|theme| theme.custom())
+    }
+
+    fn omarchy_available(&self) -> bool {
+        self.omarchy
+            .as_ref()
+            .is_some_and(OmarchyMonitor::is_available)
+    }
+
+    fn omarchy_theme_name(&self) -> Option<&str> {
+        self.omarchy.as_ref()?.theme_name()
+    }
+
+    fn omarchy_error(&self) -> Option<&str> {
+        self.omarchy.as_ref()?.last_error()
+    }
+
+    fn resolved_theme(&self, ctx: &Context) -> ResolvedTheme {
+        resolve_theme(self.theme_mode, ctx, self.omarchy_custom_theme())
+    }
+
     /// Apply the current theme preference immediately.
     pub fn apply_theme(&mut self, ctx: &Context) {
-        self.theme_mode.apply(ctx);
-        self.applied_theme = Some(self.theme_mode);
+        let resolved = self.resolved_theme(ctx);
+        apply_resolved(ctx, resolved);
+        self.applied_theme = Some(resolved);
     }
 
     /// Change the theme preference and update both concrete egui styles.
     pub fn set_theme_mode(&mut self, ctx: &Context, mode: ThemeMode) {
-        self.theme_mode = mode;
+        if mode == ThemeMode::Omarchy
+            && let Some(monitor) = self.omarchy.as_mut()
+        {
+            monitor.reload();
+        }
+        self.theme_mode = if mode == ThemeMode::Omarchy && !self.omarchy_available() {
+            ThemeMode::System
+        } else {
+            mode
+        };
         self.apply_theme(ctx);
+    }
+
+    /// Poll Omarchy without blocking and reapply whenever the exact resolved
+    /// palette changes. Other desktops have no monitor and do no file I/O.
+    fn sync_omarchy_theme(&mut self, ctx: &Context, now: Instant) {
+        if let Some(monitor) = self.omarchy.as_mut() {
+            monitor.poll(now);
+        }
+        if self.theme_mode == ThemeMode::Omarchy && self.omarchy.is_some() {
+            // egui is otherwise repaint-on-demand; keep the live sync alive.
+            ctx.request_repaint_after(POLL_INTERVAL);
+        }
+
+        let resolved = self.resolved_theme(ctx);
+        if self.applied_theme != Some(resolved) {
+            apply_resolved(ctx, resolved);
+            self.applied_theme = Some(resolved);
+        }
     }
 
     /// Add a notification to this app instance.
@@ -3763,9 +3836,7 @@ impl eframe::App for StudioApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if self.applied_theme != Some(self.theme_mode) {
-            self.apply_theme(ui.ctx());
-        }
+        self.sync_omarchy_theme(ui.ctx(), Instant::now());
 
         // Intercept a native close before anything else so unsaved work is
         // never lost silently; a clean state closes without interruption.
@@ -4011,7 +4082,10 @@ mod tests {
         assert!(app.is_ready());
         assert!(app.startup_error().is_none());
         assert_eq!(app.theme_mode, ThemeMode::Light);
-        assert_eq!(app.applied_theme, Some(ThemeMode::Light));
+        assert_eq!(
+            app.applied_theme.map(|theme| theme.mode),
+            Some(ThemeMode::Light)
+        );
         assert_eq!(app.services().unwrap().data().pokemon().len(), 1);
         assert_eq!(app.services().unwrap().settings().theme, "Light");
     }
@@ -5079,8 +5153,91 @@ mod tests {
     fn persisted_theme_names_are_case_insensitive_and_recoverable() {
         assert_eq!(theme_mode_from_settings(" Light "), ThemeMode::Light);
         assert_eq!(theme_mode_from_settings("SYSTEM"), ThemeMode::System);
+        assert_eq!(theme_mode_from_settings("OMARCHY"), ThemeMode::Omarchy);
         assert_eq!(theme_mode_from_settings("Dark"), ThemeMode::Dark);
         assert_eq!(theme_mode_from_settings("unknown"), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn omarchy_preference_falls_back_to_system_without_an_omarchy_monitor() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, data, _) = explicit_paths(&temp);
+        write_data(&data, r#"[{"name":"Pikachu"}]"#);
+        fs::write(paths.settings_file(), r#"{"Theme":"Omarchy"}"#).unwrap();
+        let services = AppServices::initialize_with(paths.clone(), Vec::<PathBuf>::new()).unwrap();
+        let context = Context::default();
+        let mut app = StudioApp::with_initialization(&context, Ok(services));
+
+        assert_eq!(app.theme_mode, ThemeMode::System);
+        assert_eq!(
+            app.applied_theme.map(|theme| theme.mode),
+            Some(ThemeMode::System)
+        );
+        app.set_settings_theme(&context, ThemeMode::Omarchy)
+            .unwrap();
+        assert_eq!(app.theme_mode, ThemeMode::System);
+        assert_eq!(AppSettings::load(paths.settings_file()).theme, "System");
+    }
+
+    #[test]
+    fn omarchy_mode_applies_and_live_reloads_a_replaced_palette() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, data, _) = explicit_paths(&temp);
+        write_data(&data, r#"[{"name":"Pikachu"}]"#);
+        fs::write(paths.settings_file(), r#"{"Theme":"Omarchy"}"#).unwrap();
+        let current = temp.path().join("omarchy-current");
+        fs::create_dir_all(current.join("theme")).unwrap();
+        fs::write(
+            current.join("theme/colors.toml"),
+            r##"
+                mode = "dark"
+                accent = "#89b4fa"
+                background = "#1e1e2e"
+                foreground = "#cdd6f4"
+            "##,
+        )
+        .unwrap();
+        fs::write(current.join("theme.name"), "catppuccin\n").unwrap();
+        let services = AppServices::initialize_with(paths, Vec::<PathBuf>::new()).unwrap();
+        let context = Context::default();
+        let mut app = StudioApp {
+            omarchy: Some(OmarchyMonitor::from_current_dir(current.clone())),
+            ..StudioApp::default()
+        };
+        app.apply_initialization(&context, Ok(services));
+
+        assert_eq!(app.theme_mode, ThemeMode::Omarchy);
+        assert_eq!(app.omarchy_theme_name(), Some("catppuccin"));
+        assert_eq!(
+            app.applied_theme.unwrap().palette.background,
+            egui::Color32::from_rgb(0x1e, 0x1e, 0x2e)
+        );
+        let start = Instant::now();
+        app.sync_omarchy_theme(&context, start);
+
+        fs::write(
+            current.join("theme/colors.toml"),
+            r##"
+                mode = "light"
+                accent = "#1e66f5"
+                background = "#eff1f5"
+                foreground = "#4c4f69"
+            "##,
+        )
+        .unwrap();
+        fs::write(current.join("theme.name"), "catppuccin-latte\n").unwrap();
+        app.sync_omarchy_theme(&context, start + POLL_INTERVAL);
+
+        assert_eq!(app.omarchy_theme_name(), Some("catppuccin-latte"));
+        assert_eq!(app.applied_theme.unwrap().theme, egui::Theme::Light);
+        assert_eq!(
+            context_palette(&context).background,
+            egui::Color32::from_rgb(0xef, 0xf1, 0xf5)
+        );
+        assert_eq!(
+            context.style_of(egui::Theme::Light).visuals.panel_fill,
+            egui::Color32::from_rgb(0xef, 0xf1, 0xf5)
+        );
     }
 
     #[test]

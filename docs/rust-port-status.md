@@ -14,7 +14,7 @@ All original feature areas have Rust implementations. This is not a claim that e
 
 ## Implemented
 
-- Responsive navigation, dark/light/system themes, native pickers, notifications, confirmations, application icon, missing-data recovery, and default-data staging.
+- Responsive navigation, dark/light/system themes plus opt-in live Omarchy palette sync on Omarchy Hyprland sessions, native pickers, notifications, confirmations, application icon, missing-data recovery, and default-data staging.
 - Sheets list/database and Sheet Editor; Pokédex viewer/editor; Moves and Abilities catalogs; Teams and 1708×960 Team Card PNGs; Encounters; Shops; Item Wiki; Dice, Type Chart, Analyzer, and Whiteboard tools; full Settings data workflows.
 - Local persistence for settings, sheets/editor play state, teams, zones, Pokédex edits, shops, Item Wiki, and whiteboard, with shell flush and close-time Save/Discard/Cancel handling.
 - Website and Markdown import, Markdown/HTML/CF_HTML export, library export-all, and portable shop exchange (`pokemon-rpg-studio/shops`, version 2).
@@ -31,9 +31,10 @@ The final source checkpoint passes:
 | `cargo fmt --all -- --check` | Passed |
 | `cargo check --workspace --all-targets` | Passed with no warnings |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Passed with zero diagnostics |
-| `cargo test --workspace` | **443 passed, 0 failed**: 248 app and 195 core |
+| `cargo test --workspace` | **464 passed, 0 failed**: 268 app and 196 core |
 | `PokemonRpgStudio --check` with synthetic fixtures | Exit `0` valid data+sprites, `2` no sprites, `3` missing data, and `1` malformed JSON all verified |
 | Native Linux GUI smoke | Sheets, Pokédex, Settings, Item Wiki, and Tools rendered with real synthetic data/sprites; a live dice expression returned a detailed result; clean native close exited `0` |
+| Omarchy theme smoke | Real Catppuccin colors rendered correctly; a temporary atomic dark-to-light palette replacement updated the running app; disabled Omarchy markers fell back to the built-in System palette without reading the fake palette |
 | Final packaged screenshot recapture | Passed using the release binary: corrected Sheets/Dice text and single-line Pokédex type badges verified; clean close exited `0` |
 | Script checks | `bash -n`, `sh -n`, and `git diff --check` passed |
 | Linux release package | Folder and tarball built successfully offline; archive listing and packaged `--version` verified |

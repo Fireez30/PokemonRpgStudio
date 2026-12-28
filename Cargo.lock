@@ -2679,6 +2679,7 @@ version = "1.3.0"
 dependencies = [
  "base64",
  "chrono",
+ "dirs",
  "eframe",
  "egui",
  "egui_extras",

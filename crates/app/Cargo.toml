@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+dirs.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
 eframe.workspace = true

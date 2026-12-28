@@ -23,6 +23,14 @@ const TABLE_MIN_WIDTH: f32 = 720.0;
 const TABLE_HEIGHT_RESERVE: f32 = 280.0;
 /// Shortest the table and details pane may get on small windows.
 const TABLE_MIN_HEIGHT: f32 = 320.0;
+// The wide layout places both panes inside `ui.horizontal`, whose children
+// only see the current line height (about one widget) as available height.
+// A scroll area sizes itself from that available height, so without an
+// explicit floor the table collapses to a few rows and hides the rest
+// behind its virtualization buffer. Passing the window-derived height as
+// `min_scrolled_height` as well as the cap makes each pane fill the
+// vertical space; `auto_shrink` still shrinks a pane when its content is
+// shorter than that.
 const HOLDER_TIER_ORDER: [&str; 4] = ["Base", "Advanced", "High", "Mega"];
 
 /// One visible ability, its normalized frequency, summary, and holder count.
@@ -538,7 +546,7 @@ fn draw_table(
         .column(Column::remainder().at_least(220.0).clip(true))
         .column(Column::exact(86.0).clip(true))
         .column(Column::exact(58.0).clip(true))
-        .min_scrolled_height(200.0)
+        .min_scrolled_height(max_height)
         .max_scroll_height(max_height)
         .auto_shrink([false, true])
         .header(24.0, |mut header| {
@@ -628,13 +636,11 @@ fn draw_details(
     groups: &[AbilityHolderGroup],
     actions: &mut DetailsActions,
 ) {
+    let max_height = inner_scroll_max_height(ui, TABLE_HEIGHT_RESERVE, TABLE_MIN_HEIGHT);
     ScrollArea::vertical()
         .id_salt("abilities_details_scroll")
-        .max_height(inner_scroll_max_height(
-            ui,
-            TABLE_HEIGHT_RESERVE,
-            TABLE_MIN_HEIGHT,
-        ))
+        .min_scrolled_height(max_height)
+        .max_height(max_height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let Some(row) = selected else {
@@ -761,6 +767,26 @@ fn combo_pokemon(ui: &mut Ui, pokemon_names: &[String], selected: &mut Option<St
         .selected_text(selected_text)
         .width(200.0)
         .show_ui(ui, |ui| {
+            // Search field above the list: with thousands of species, scrolling
+            // the raw list is impractical, so the popup filters as the user
+            // types. The text lives in egui's temp memory because the popup
+            // contents are rebuilt every frame while it is open.
+            let search_id = egui::Id::unique(("abilities_pokemon_filter", "pokemon_search"));
+            let mut search = ui
+                .data(|data| data.get_temp::<String>(search_id))
+                .unwrap_or_default();
+            let search_response = ui.add(
+                TextEdit::singleline(&mut search)
+                    .hint_text("Search Pokémon…")
+                    .desired_width(f32::INFINITY),
+            );
+            if search_response.changed() {
+                ui.data_mut(|data| data.insert_temp(search_id, search.clone()));
+            }
+            // Type immediately after opening the combo, without an extra click.
+            search_response.request_focus();
+
+            let needle = search.trim().to_lowercase();
             if ui
                 .selectable_label(selected.is_none(), "Any Pokémon")
                 .clicked()
@@ -772,11 +798,18 @@ fn combo_pokemon(ui: &mut Ui, pokemon_names: &[String], selected: &mut Option<St
                 .id_salt("abilities_pokemon_options")
                 .max_height(360.0)
                 .show(ui, |ui| {
-                    for name in pokemon_names {
+                    let mut shown = 0usize;
+                    for name in pokemon_names.iter().filter(|name| {
+                        needle.is_empty() || name.to_lowercase().contains(needle.as_str())
+                    }) {
+                        shown += 1;
                         let active = selected.as_deref() == Some(name.as_str());
                         if ui.selectable_label(active, name).clicked() {
                             *selected = Some(name.clone());
                         }
+                    }
+                    if shown == 0 {
+                        ui.label(RichText::new("No Pokémon matches this search.").weak());
                     }
                 });
         });

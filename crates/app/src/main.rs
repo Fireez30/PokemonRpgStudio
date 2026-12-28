@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod navigation;
+pub mod omarchy;
 pub mod pages;
 pub mod services;
 pub mod theme;

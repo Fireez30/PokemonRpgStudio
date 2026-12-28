@@ -1627,8 +1627,8 @@ fn render_browser(
         });
 }
 
-/// Build one row of the virtualized species list and return its button
-/// response.
+/// Build one row of the virtualized species list and return a response for
+/// the full clickable row, including its name button.
 ///
 /// The row is laid out in a fixed-height child UI clipped to its own rect,
 /// and the parent cursor is advanced by exactly that rect up front. No matter
@@ -1671,6 +1671,15 @@ fn species_row(
     );
     row_ui.shrink_clip_rect(row_rect);
 
+    // Register the full row before its contents so the name button remains
+    // the topmost child there, while sprites, badges and blank space are all
+    // clickable too. A single primary click opens the species in either area.
+    let row_response = row_ui.interact(
+        row_rect,
+        row_ui.scope_id().with("open"),
+        egui::Sense::click(),
+    );
+
     let button = if narrow {
         let line = row_ui.horizontal(|ui| species_row_button(ui, cache, resolver, species, active));
         row_ui.horizontal(|ui| {
@@ -1694,7 +1703,7 @@ fn species_row(
         .painter()
         .hline(row_rect.x_range(), row_rect.bottom() - stroke.width, stroke);
 
-    button
+    button.union(row_response)
 }
 
 /// Sprite thumbnail and name button of one species row.
@@ -3637,6 +3646,75 @@ mod tests {
             row_width <= SPECIES_ROW_WRAP_WIDTH,
             "widest real row is {row_width} px but the wrap threshold is {SPECIES_ROW_WRAP_WIDTH}; badges would clip"
         );
+    }
+
+    #[test]
+    fn species_row_opens_on_a_single_click_outside_the_name_button() {
+        fn run_frame(
+            context: &Context,
+            cache: &mut ImageTextureCache,
+            species: &PokemonSpecies,
+            frame: u64,
+            events: Vec<egui::Event>,
+        ) -> (egui::Rect, egui::Response) {
+            let mut input = window_input(800.0, 200.0);
+            input.time = Some(frame as f64 / 60.0);
+            input.events = events;
+            let mut result = None;
+            let output = context.run_ui(input, |ui| {
+                let bounds = egui::Rect::from_min_size(
+                    ui.next_widget_position(),
+                    vec2(ui.available_width(), SPECIES_ROW_HEIGHT),
+                );
+                let response = species_row(ui, cache, None, species, false, false, 0);
+                result = Some((bounds, response));
+            });
+            output.drop_without_applying_deltas();
+            result.expect("species row response")
+        }
+
+        let context = Context::default();
+        let mut cache = ImageTextureCache::new();
+        let species = species("pikachu", &["Electric"]);
+        let (bounds, _) = run_frame(&context, &mut cache, &species, 1, Vec::new());
+        // The old name button is on the left. This point is deliberately in
+        // the blank right side of the row, where users also expect to click.
+        let click = egui::pos2(bounds.right() - 12.0, bounds.center().y);
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        let (_, response) = run_frame(
+            &context,
+            &mut cache,
+            &species,
+            2,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        assert!(!response.clicked());
+        let (_, response) = run_frame(
+            &context,
+            &mut cache,
+            &species,
+            3,
+            vec![pointer_button(true)],
+        );
+        assert!(!response.clicked(), "a press alone is not a click");
+        let (_, response) = run_frame(
+            &context,
+            &mut cache,
+            &species,
+            4,
+            vec![pointer_button(false)],
+        );
+        assert!(
+            response.clicked(),
+            "one primary click anywhere in the row should open the species"
+        );
+        assert!(!response.double_clicked());
     }
 
     /// Rows in the virtualized list must advance by exactly one row pitch and

@@ -306,7 +306,7 @@ impl StudioApp {
         let Some(services) = self.services.as_mut() else {
             return Ok(());
         };
-        services.settings_mut().theme = mode.title().to_owned();
+        services.settings_mut().theme = self.theme_mode.title().to_owned();
         self.sync_settings_from_pages();
         self.save_settings_if_changed()?;
         Ok(())
@@ -1071,11 +1071,17 @@ impl StudioApp {
             )
         };
 
+        let omarchy_theme_name = self.omarchy_theme_name().map(str::to_owned);
+        let omarchy_error = self.omarchy_error().map(str::to_owned);
+        let omarchy_available = omarchy_theme_name.is_some();
         let mut actions = Vec::new();
         section(ui, "Appearance", |ui| {
             ui.label("Choose how Pokémon RPG Studio looks:");
             ui.horizontal_wrapped(|ui| {
                 for mode in ThemeMode::ALL {
+                    if mode == ThemeMode::Omarchy && !omarchy_available {
+                        continue;
+                    }
                     if ui
                         .selectable_label(self.theme_mode == mode, mode.title())
                         .clicked()
@@ -1087,6 +1093,16 @@ impl StudioApp {
             ui.label(
                 RichText::new("System follows the operating system theme reported to egui.").weak(),
             );
+            if let Some(name) = omarchy_theme_name {
+                ui.label(
+                    RichText::new(format!(
+                        "Omarchy follows the active “{name}” palette and updates when you switch themes."
+                    ))
+                    .weak(),
+                );
+            } else if let Some(error) = omarchy_error {
+                ui.label(RichText::new(format!("Omarchy sync is unavailable: {error}")).weak());
+            }
         });
         ui.add_space(12.0);
 

@@ -27,6 +27,12 @@ The images in `docs/screenshots/` show the previous C# UI and are retained as hi
 
 The shell includes responsive navigation, dark/light/system themes, notifications, confirmation dialogs, native file pickers, missing-data recovery, and close-time **Save & Close / Discard & Close / Cancel** handling when unsaved work remains.
 
+### Omarchy theme sync
+
+When the app runs in an active Omarchy Hyprland session, **Settings → Appearance** also offers **Omarchy**. That mode reads the active palette from `~/.local/state/omarchy/current/theme/colors.toml` and checks it once per second, so switching Omarchy themes updates the app without a restart. The integration is read-only and supports both dark and light Omarchy themes.
+
+Other desktops never read Omarchy files and show only Dark, Light, and System. If a settings file containing `Theme: "Omarchy"` is moved to another desktop, the app safely falls back to System. Dark, Light, and System retain their existing behavior on Omarchy too; sync is opt-in through the Omarchy mode.
+
 ## Local data
 
 Default folders are:
@@ -177,8 +183,9 @@ The final Rust checkpoint passes:
 - `cargo fmt --all -- --check`;
 - `cargo check --workspace --all-targets`;
 - `cargo clippy --workspace --all-targets -- -D warnings`;
-- **443 tests: 248 app and 195 core, 0 failed**;
+- **464 tests: 268 app and 196 core, 0 failed**;
 - native Linux window smoke tests using synthetic temporary data, including real rendering, navigation, a dice roll, and clean close;
+- native Omarchy dark/light rendering and live palette replacement, plus non-Omarchy fallback, verified with temporary theme state;
 - `--check` exit codes `0`, `1`, `2`, and `3` using temporary fixtures;
 - shell syntax and `git diff --check` validation.
 

@@ -18,32 +18,36 @@ pub const CARD_CORNER_RADIUS: u8 = 8;
 /// Default badge corner radius.
 pub const BADGE_CORNER_RADIUS: u8 = 10;
 
-/// User-facing theme preference. `System` delegates to egui's OS theme detection.
+/// User-facing theme preference. `System` delegates to egui's OS theme detection;
+/// `Omarchy` is resolved by the app only when an active Omarchy palette exists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
     Light,
     #[default]
     System,
+    Omarchy,
 }
 
 impl ThemeMode {
-    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
+    pub const ALL: [Self; 4] = [Self::Dark, Self::Light, Self::System, Self::Omarchy];
 
     pub const fn title(self) -> &'static str {
         match self {
             Self::Dark => "Dark",
             Self::Light => "Light",
             Self::System => "System",
+            Self::Omarchy => "Omarchy",
         }
     }
 
     /// Resolve this preference to a concrete egui theme for color lookup.
+    /// Omarchy without a detected palette safely uses the system fallback.
     pub fn resolve(self, ctx: &Context) -> Theme {
         match self {
             Self::Dark => Theme::Dark,
             Self::Light => Theme::Light,
-            Self::System => ctx.system_theme().unwrap_or(Theme::Dark),
+            Self::System | Self::Omarchy => ctx.system_theme().unwrap_or(Theme::Dark),
         }
     }
 
@@ -58,7 +62,7 @@ impl From<ThemeMode> for ThemePreference {
         match mode {
             ThemeMode::Dark => Self::Dark,
             ThemeMode::Light => Self::Light,
-            ThemeMode::System => Self::System,
+            ThemeMode::System | ThemeMode::Omarchy => Self::System,
         }
     }
 }
@@ -75,10 +79,28 @@ pub struct Palette {
     pub muted: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    pub selection: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub error: Color32,
     pub info: Color32,
+}
+
+/// A desktop-supplied concrete theme and its complete Studio palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomTheme {
+    pub theme: Theme,
+    pub palette: Palette,
+}
+
+/// The exact style applied to a context. Comparing this snapshot catches OS
+/// dark/light changes and live desktop palette changes, not just mode changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedTheme {
+    pub mode: ThemeMode,
+    pub preference: ThemePreference,
+    pub theme: Theme,
+    pub palette: Palette,
 }
 
 /// Return the Studio palette for a concrete dark or light theme.
@@ -94,6 +116,7 @@ pub fn palette(theme: Theme) -> Palette {
             muted: Color32::from_rgb(0xa0, 0xa8, 0xba),
             accent: Color32::from_rgb(0x7a, 0xa2, 0xf7),
             accent_hover: Color32::from_rgb(0x9b, 0xb8, 0xff),
+            selection: Color32::from_rgb(0x7a, 0xa2, 0xf7).linear_multiply(0.35),
             success: Color32::from_rgb(0x7a, 0xc7, 0x4c),
             warning: Color32::from_rgb(0xf7, 0xd0, 0x2c),
             error: Color32::from_rgb(0xf9, 0x55, 0x87),
@@ -109,6 +132,7 @@ pub fn palette(theme: Theme) -> Palette {
             muted: Color32::from_rgb(0x5d, 0x66, 0x78),
             accent: Color32::from_rgb(0x31, 0x5e, 0xfb),
             accent_hover: Color32::from_rgb(0x5b, 0x7d, 0xff),
+            selection: Color32::from_rgb(0x31, 0x5e, 0xfb).linear_multiply(0.35),
             success: Color32::from_rgb(0x39, 0x84, 0x35),
             warning: Color32::from_rgb(0xa0, 0x72, 0x00),
             error: Color32::from_rgb(0xc4, 0x2b, 0x5a),
@@ -117,9 +141,14 @@ pub fn palette(theme: Theme) -> Palette {
     }
 }
 
+fn palette_id() -> egui::Id {
+    egui::Id::unique("pokemon_rpg_studio_context_palette")
+}
+
 /// Return the palette for the context's currently resolved theme.
 pub fn context_palette(ctx: &Context) -> Palette {
-    palette(ctx.theme())
+    ctx.data(|data| data.get_temp(palette_id()))
+        .unwrap_or_else(|| palette(ctx.theme()))
 }
 
 /// Height budget for an inner scroll region (list, table, details pane) on a
@@ -138,12 +167,57 @@ pub fn inner_scroll_max_height(ui: &Ui, reserve: f32, min: f32) -> f32 {
     (window_height - reserve).clamp(min, 8_000.0)
 }
 
-/// Apply dark/light/system preference and consistent Studio styling.
-///
-/// Both concrete styles are configured so changing the OS theme while in
-/// `System` mode does not lose the custom colors or text sizes.
+/// Resolve a mode, optionally using a desktop-supplied Omarchy palette.
+pub fn resolve_theme(mode: ThemeMode, ctx: &Context, custom: Option<CustomTheme>) -> ResolvedTheme {
+    match mode {
+        ThemeMode::Dark | ThemeMode::Light => {
+            let theme = mode.resolve(ctx);
+            ResolvedTheme {
+                mode,
+                preference: ThemePreference::from(mode),
+                theme,
+                palette: palette(theme),
+            }
+        }
+        ThemeMode::System => {
+            let theme = mode.resolve(ctx);
+            ResolvedTheme {
+                mode,
+                preference: ThemePreference::System,
+                theme,
+                palette: palette(theme),
+            }
+        }
+        ThemeMode::Omarchy => {
+            if let Some(custom) = custom {
+                ResolvedTheme {
+                    mode,
+                    preference: ThemePreference::from(custom.theme),
+                    theme: custom.theme,
+                    palette: custom.palette,
+                }
+            } else {
+                let theme = mode.resolve(ctx);
+                ResolvedTheme {
+                    mode,
+                    preference: ThemePreference::System,
+                    theme,
+                    palette: palette(theme),
+                }
+            }
+        }
+    }
+}
+
+/// Apply a mode without a desktop palette. The app uses `resolve_theme` and
+/// `apply_resolved` directly when Omarchy sync is active.
 pub fn apply_theme(ctx: &Context, mode: ThemeMode) {
-    ctx.set_theme(ThemePreference::from(mode));
+    apply_resolved(ctx, resolve_theme(mode, ctx, None));
+}
+
+/// Apply an exact resolved palette and consistent Studio styling.
+pub fn apply_resolved(ctx: &Context, resolved: ResolvedTheme) {
+    ctx.set_theme(resolved.preference);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(SPACING_SM, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
@@ -172,13 +246,32 @@ pub fn apply_theme(ctx: &Context, mode: ThemeMode) {
             FontId::new(13.0, FontFamily::Monospace),
         );
     });
-    ctx.set_visuals_of(Theme::Dark, visuals_for(Theme::Dark));
-    ctx.set_visuals_of(Theme::Light, visuals_for(Theme::Light));
+
+    let dark_palette = if resolved.theme == Theme::Dark {
+        resolved.palette
+    } else {
+        palette(Theme::Dark)
+    };
+    let light_palette = if resolved.theme == Theme::Light {
+        resolved.palette
+    } else {
+        palette(Theme::Light)
+    };
+    ctx.set_visuals_of(Theme::Dark, visuals_for_palette(Theme::Dark, dark_palette));
+    ctx.set_visuals_of(
+        Theme::Light,
+        visuals_for_palette(Theme::Light, light_palette),
+    );
+    ctx.data_mut(|data| data.insert_temp(palette_id(), resolved.palette));
 }
 
-/// Build the complete visuals for one concrete theme.
+/// Build the complete visuals for one concrete built-in theme.
 pub fn visuals_for(theme: Theme) -> Visuals {
-    let colors = palette(theme);
+    visuals_for_palette(theme, palette(theme))
+}
+
+/// Build complete visuals from any desktop-supplied palette.
+pub fn visuals_for_palette(theme: Theme, colors: Palette) -> Visuals {
     let mut visuals = theme.default_visuals();
     let radius = CornerRadius::same(CARD_CORNER_RADIUS);
 
@@ -193,7 +286,7 @@ pub fn visuals_for(theme: Theme) -> Visuals {
     visuals.warn_fg_color = colors.warning;
     visuals.error_fg_color = colors.error;
     visuals.weak_text_color = Some(colors.muted);
-    visuals.selection.bg_fill = colors.accent.linear_multiply(0.35);
+    visuals.selection.bg_fill = colors.selection;
     visuals.selection.stroke = Stroke::new(1.0, colors.text);
 
     visuals.widgets.noninteractive.bg_fill = colors.surface;
@@ -227,6 +320,21 @@ pub fn visuals_for(theme: Theme) -> Visuals {
     visuals.widgets.open.corner_radius = radius;
 
     visuals
+}
+
+/// Mix two sRGB colors, with `amount = 0` returning `from` and `1` returning `to`.
+pub(crate) fn mix(from: Color32, to: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let from = from.to_srgba_unmultiplied();
+    let to = to.to_srgba_unmultiplied();
+    let channel =
+        |a: u8, b: u8| (f32::from(a) * (1.0 - amount) + f32::from(b) * amount).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        channel(from[0], to[0]),
+        channel(from[1], to[1]),
+        channel(from[2], to[2]),
+        channel(from[3], to[3]),
+    )
 }
 
 /// RPG element types supported by the original application.
@@ -429,6 +537,49 @@ mod tests {
             palette(Theme::Light).background
         );
         assert_eq!(ThemeMode::default(), ThemeMode::System);
+    }
+
+    #[test]
+    fn omarchy_resolution_applies_the_custom_palette_and_has_a_system_fallback() {
+        let context = Context::default();
+        let mut custom_palette = palette(Theme::Light);
+        custom_palette.background = Color32::from_rgb(0xef, 0xf1, 0xf5);
+        custom_palette.accent = Color32::from_rgb(0x1e, 0x66, 0xf5);
+        custom_palette.selection = Color32::from_rgb(0xcc, 0xd0, 0xda);
+        let custom = CustomTheme {
+            theme: Theme::Light,
+            palette: custom_palette,
+        };
+
+        let resolved = resolve_theme(ThemeMode::Omarchy, &context, Some(custom));
+        assert_eq!(resolved.preference, ThemePreference::Light);
+        assert_eq!(resolved.theme, Theme::Light);
+        assert_eq!(resolved.palette, custom_palette);
+        apply_resolved(&context, resolved);
+        assert_eq!(context_palette(&context), custom_palette);
+        assert_eq!(
+            context.style_of(Theme::Light).visuals.panel_fill,
+            custom_palette.background
+        );
+        assert_eq!(
+            context.style_of(Theme::Light).visuals.selection.bg_fill,
+            custom_palette.selection
+        );
+        // egui derives RichText::strong() from the active widget foreground.
+        // Keep it readable on panel backgrounds rather than deriving it from
+        // the accent fill used by clicked buttons.
+        assert_eq!(
+            context.style_of(Theme::Light).visuals.strong_text_color(),
+            custom_palette.text
+        );
+
+        let fallback = resolve_theme(ThemeMode::Omarchy, &context, None);
+        assert_eq!(fallback.mode, ThemeMode::Omarchy);
+        assert_eq!(fallback.preference, ThemePreference::System);
+        assert_eq!(
+            resolve_theme(ThemeMode::Dark, &context, Some(custom)).palette,
+            palette(Theme::Dark)
+        );
     }
 
     #[test]
