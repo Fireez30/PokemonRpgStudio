@@ -581,6 +581,20 @@ impl StudioApp {
             ));
         }
         drop(teams);
+        let trainer_shared = self.trainer_workspace();
+        let trainers = trainer_shared.borrow();
+        if trainers.is_dirty() {
+            pending.push(format!(
+                "trainers: {}",
+                trainers
+                    .dirty_ids()
+                    .chain(trainers.deleted_ids())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        drop(trainers);
         if self.encounters_page.is_dirty()
             || super::zone_collection_dirty(self.encounters_page.zones(), &self.zone_snapshot)
         {

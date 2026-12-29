@@ -14,6 +14,8 @@ pub mod shop_editor;
 pub mod shops;
 pub mod team_card;
 pub mod teams;
+pub mod trainer_editor;
+pub mod trainers;
 pub mod type_chart;
 pub mod whiteboard;
 
@@ -31,5 +33,7 @@ pub use shop_editor::ShopEditorPage;
 pub use shops::ShopsPage;
 pub use team_card::TeamCardPage;
 pub use teams::TeamsPage;
+pub use trainer_editor::TrainerEditorPage;
+pub use trainers::TrainersPage;
 pub use type_chart::TypeChartPage;
 pub use whiteboard::WhiteboardPage;

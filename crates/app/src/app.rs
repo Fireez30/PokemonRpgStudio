@@ -10,7 +10,7 @@ use eframe::egui;
 use egui::{Align2, Context, Frame, Id, Margin, RichText, ScrollArea, Ui, Window};
 use pokemon_rpg_studio_core::data::{DATA_FILE_NAMES, GameData, MissingDataError};
 use pokemon_rpg_studio_core::models::{
-    AppSettings, PokemonSpecies, SheetRecord, TeamRecord, ZoneRecord,
+    AppSettings, PokemonSpecies, SheetRecord, TeamRecord, TrainerRecord, ZoneRecord,
 };
 use pokemon_rpg_studio_core::storage::{JsonRecordStore, folders};
 
@@ -29,10 +29,11 @@ use crate::pages::shops::{SharedShopWorkspace, ShopWorkspace};
 use crate::pages::teams::{
     SharedTeamWorkspace, TeamCardMode, TeamNavigationRequest, TeamWorkspace,
 };
+use crate::pages::trainers::{SharedTrainerWorkspace, TrainerWorkspace};
 use crate::pages::{
     AbilitiesPage, AnalyzerPage, DicePage, EncountersPage, ItemWikiPage, MovesPage, PokedexPage,
     SheetDatabasePage, SheetEditorPage, SheetsPage, ShopEditorPage, ShopsPage, TeamCardPage,
-    TeamsPage, TypeChartPage, WhiteboardPage,
+    TeamsPage, TrainerEditorPage, TrainersPage, TypeChartPage, WhiteboardPage,
 };
 use crate::services::{
     AppServices, AppServicesError, FileDialogOptions, FileDialogs, FileFilter, ImageTextureCache,
@@ -164,6 +165,8 @@ pub struct StudioApp {
     pub sheets_page: SheetsPage,
     pub sheet_database_page: SheetDatabasePage,
     pub sheet_editor_page: SheetEditorPage,
+    pub trainers_page: TrainersPage,
+    pub trainer_editor_page: TrainerEditorPage,
     pub pokedex_page: PokedexPage,
     pub moves_page: MovesPage,
     pub abilities_page: AbilitiesPage,
@@ -190,6 +193,9 @@ pub struct StudioApp {
     /// Last clean on-disk content per team ID, used for optimistic
     /// concurrency so a dirty write cannot overwrite an external edit.
     team_baseline: BTreeMap<String, TeamRecord>,
+    /// Last clean on-disk content per trainer ID, used for optimistic
+    /// concurrency so a dirty write cannot overwrite an external edit.
+    trainer_baseline: BTreeMap<String, TrainerRecord>,
     pending_species_edits: VecDeque<SpeciesEditRequest>,
     species_edit_save_blocked: bool,
     pending_add_to_team: VecDeque<AddToTeamRequest>,
@@ -218,6 +224,7 @@ impl Default for StudioApp {
         let shop_workspace = ShopWorkspace::new_shared();
         let sheet_workspace = SheetLibraryWorkspace::new_shared();
         let team_workspace = TeamWorkspace::new_shared();
+        let trainer_workspace = TrainerWorkspace::new_shared();
         Self {
             navigation: NavigationState::new(),
             theme_mode: ThemeMode::default(),
@@ -228,6 +235,8 @@ impl Default for StudioApp {
             sheets_page: SheetsPage::with_workspace(sheet_workspace.clone()),
             sheet_database_page: SheetDatabasePage::with_workspace(sheet_workspace),
             sheet_editor_page: SheetEditorPage::new(),
+            trainers_page: TrainersPage::with_workspace(trainer_workspace.clone()),
+            trainer_editor_page: TrainerEditorPage::with_workspace(trainer_workspace),
             pokedex_page: PokedexPage::new(),
             moves_page: MovesPage::new(),
             abilities_page: AbilitiesPage::new(),
@@ -247,6 +256,7 @@ impl Default for StudioApp {
             zone_snapshot: BTreeMap::new(),
             sheet_baseline: BTreeMap::new(),
             team_baseline: BTreeMap::new(),
+            trainer_baseline: BTreeMap::new(),
             pending_species_edits: VecDeque::new(),
             species_edit_save_blocked: false,
             pending_add_to_team: VecDeque::new(),
@@ -418,6 +428,16 @@ impl StudioApp {
             .map_err(|error| {
                 format!("Could not load teams: {error}; the last good snapshot was kept")
             })?;
+        let trainers = self
+            .services
+            .as_ref()
+            .unwrap()
+            .library()
+            .trainers
+            .list_checked()
+            .map_err(|error| {
+                format!("Could not load trainers: {error}; the last good snapshot was kept")
+            })?;
         let board = self
             .services
             .as_ref()
@@ -487,6 +507,16 @@ impl StudioApp {
         }
         self.sync_sheet_baseline(&sheets);
         self.sync_team_baseline(&teams);
+        // Trainer sheets use the same clean-snapshot replacement rule: a dirty
+        // workspace keeps its unsaved records across a data reload.
+        {
+            let shared = self.trainer_workspace();
+            let mut workspace = shared.borrow_mut();
+            if !workspace.is_dirty() && !trainer_records_equal(workspace.records(), &trainers) {
+                workspace.set_records(trainers.clone());
+            }
+        }
+        self.sync_trainer_baseline(&trainers);
         self.sheets_page.set_shared_image_resolver(resolver.clone());
         self.sheets_page
             .set_sorting(settings.sheet_sort, settings.sheet_sort_descending);
@@ -586,7 +616,13 @@ impl StudioApp {
 
     fn current_section_views(&self) -> BTreeMap<String, String> {
         let mut views = BTreeMap::new();
-        for page in [PageId::Sheets, PageId::Teams, PageId::Shops, PageId::Tools] {
+        for page in [
+            PageId::Sheets,
+            PageId::Teams,
+            PageId::Shops,
+            PageId::Trainers,
+            PageId::Tools,
+        ] {
             let Some(section) = section_key(page) else {
                 continue;
             };
@@ -616,7 +652,13 @@ impl StudioApp {
     }
 
     fn restore_section_views(&mut self, settings: &AppSettings) {
-        for page in [PageId::Sheets, PageId::Teams, PageId::Shops, PageId::Tools] {
+        for page in [
+            PageId::Sheets,
+            PageId::Teams,
+            PageId::Shops,
+            PageId::Trainers,
+            PageId::Tools,
+        ] {
             let Some(section) = section_key(page) else {
                 continue;
             };
@@ -1123,6 +1165,9 @@ impl StudioApp {
         }
         errors.extend(self.process_editor_requests());
         if let Err(error) = self.save_sheets() {
+            errors.push(error);
+        }
+        if let Err(error) = self.save_trainers() {
             errors.push(error);
         }
         if let Err(error) = self.save_teams() {
@@ -1714,6 +1759,208 @@ impl StudioApp {
             if !dirty_ids.contains(&record.id) {
                 self.team_baseline.insert(record.id.clone(), record.clone());
             }
+        }
+    }
+
+    /// Refresh the trainer optimistic-concurrency baseline from a freshly
+    /// loaded disk snapshot, mirroring `sync_team_baseline`.
+    pub fn sync_trainer_baseline(&mut self, disk_trainers: &[TrainerRecord]) {
+        let dirty_ids: BTreeSet<String> = self
+            .trainer_workspace()
+            .borrow()
+            .dirty_ids()
+            .cloned()
+            .collect();
+        let disk_ids: BTreeSet<String> = disk_trainers
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        self.trainer_baseline
+            .retain(|id, _| disk_ids.contains(id) || dirty_ids.contains(id));
+        for record in disk_trainers {
+            if !dirty_ids.contains(&record.id) {
+                self.trainer_baseline
+                    .insert(record.id.clone(), record.clone());
+            }
+        }
+    }
+
+    /// Save dirty trainer edits and staged deletions, one JSON file per
+    /// trainer. Every write goes through a checked disk read and the
+    /// optimistic-concurrency baseline so an external edit is never
+    /// overwritten, and each record is read back before it is marked clean.
+    pub fn save_trainers(&mut self) -> Result<(), String> {
+        if self.services.is_none() {
+            return Ok(());
+        }
+        let (dirty, deleted, records) = {
+            let shared = self.trainer_workspace();
+            let workspace = shared.borrow();
+            (
+                workspace.dirty_ids().cloned().collect::<BTreeSet<_>>(),
+                workspace.deleted_ids().cloned().collect::<BTreeSet<_>>(),
+                workspace.records().to_vec(),
+            )
+        };
+        if dirty.is_empty() && deleted.is_empty() {
+            return Ok(());
+        }
+
+        let library = self.services.as_ref().unwrap().library().clone();
+        let mut errors = Vec::new();
+        let mut save_failed = false;
+
+        for id in dirty.iter() {
+            let Some(record) = records.iter().find(|record| &record.id == id).cloned() else {
+                self.trainer_workspace().borrow_mut().mark_saved(id);
+                continue;
+            };
+            if !JsonRecordStore::<TrainerRecord>::is_valid_id(id) {
+                errors.push(format!(
+                    "Trainer “{}” has invalid id “{id}”.",
+                    record.display_name()
+                ));
+                save_failed = true;
+                continue;
+            }
+            let on_disk = match library.trainers.get_checked(id) {
+                Ok(record) => record,
+                Err(error) => {
+                    errors.push(format!(
+                        "Could not save trainer “{}”: the existing record on disk could not be read ({error}); local changes were kept.",
+                        record.display_name()
+                    ));
+                    save_failed = true;
+                    continue;
+                }
+            };
+
+            // Reconcile when disk already holds the local content.
+            if let Some(disk) = &on_disk
+                && trainer_content_equal(disk, &record)
+            {
+                self.trainer_baseline.insert(id.clone(), disk.clone());
+                self.trainer_workspace().borrow_mut().mark_saved(id);
+                continue;
+            }
+
+            // Optimistic-concurrency guard against external edits/deletions.
+            let baseline = self.trainer_baseline.get(id).cloned();
+            if let Some(base) = baseline.as_ref() {
+                let local_changed = !trainer_content_equal(base, &record);
+                match &on_disk {
+                    None if local_changed => {
+                        errors.push(format!(
+                            "Trainer “{}” was deleted outside the app after it was loaded; refusing to recreate it over local changes. Reload the library or discard the local changes.",
+                            record.display_name()
+                        ));
+                        save_failed = true;
+                        continue;
+                    }
+                    None => {
+                        let shared = self.trainer_workspace();
+                        let mut workspace = shared.borrow_mut();
+                        workspace.delete_trainer(id);
+                        workspace.mark_deletion_saved(id);
+                        drop(workspace);
+                        self.trainer_baseline.remove(id);
+                        continue;
+                    }
+                    Some(disk) if !trainer_content_equal(base, disk) && local_changed => {
+                        errors.push(format!(
+                            "Trainer “{}” was changed outside the app after it was loaded; refusing to overwrite the external edit. Reload the library or discard the local changes.",
+                            record.display_name()
+                        ));
+                        save_failed = true;
+                        continue;
+                    }
+                    Some(disk) if !trainer_content_equal(base, disk) => {
+                        let shared = self.trainer_workspace();
+                        let mut workspace = shared.borrow_mut();
+                        if let Some(current) = workspace.record_mut(id) {
+                            *current = disk.clone();
+                        }
+                        workspace.mark_saved(id);
+                        drop(workspace);
+                        self.trainer_baseline.insert(id.clone(), disk.clone());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut candidate = record.clone();
+            match library.trainers.save_touched(&mut candidate) {
+                Ok(_) => match library.trainers.get_checked(id) {
+                    Ok(Some(saved)) => {
+                        self.trainer_baseline.insert(id.clone(), saved.clone());
+                        let shared = self.trainer_workspace();
+                        let mut workspace = shared.borrow_mut();
+                        if workspace
+                            .record(id)
+                            .is_some_and(|current| current == &record)
+                        {
+                            if let Some(current) = workspace.record_mut(id) {
+                                *current = saved;
+                            }
+                            workspace.mark_saved(id);
+                        } else if workspace.record(id).is_some() {
+                            // A newer in-memory edit stays dirty for the next pass.
+                            workspace.mark_dirty(id);
+                        }
+                    }
+                    Ok(None) => {
+                        errors.push(format!(
+                            "Trainer “{}” was written but is unexpectedly absent when read back; it will be reconciled on retry.",
+                            record.display_name()
+                        ));
+                        save_failed = true;
+                    }
+                    Err(error) => {
+                        errors.push(format!(
+                            "Trainer “{}” was written but its snapshot could not be read back: {error}; it will be reconciled on retry.",
+                            record.display_name()
+                        ));
+                        save_failed = true;
+                    }
+                },
+                Err(error) => {
+                    errors.push(format!(
+                        "Could not save trainer “{}”: {error}",
+                        record.display_name()
+                    ));
+                    save_failed = true;
+                }
+            }
+        }
+
+        // A failed write must never be followed by deletion of its record.
+        if !save_failed {
+            for id in deleted {
+                if records.iter().any(|record| record.id == id) {
+                    errors.push(format!(
+                        "Trainer id “{id}” is both saved and deleted; the deletion was retained."
+                    ));
+                    continue;
+                }
+                match library.trainers.delete(&id) {
+                    Ok(_) => {
+                        self.trainer_workspace()
+                            .borrow_mut()
+                            .mark_deletion_saved(&id);
+                        self.trainer_baseline.remove(&id);
+                    }
+                    Err(error) => {
+                        errors.push(format!("Could not delete trainer “{id}”: {error}"));
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
         }
     }
 
@@ -2888,6 +3135,11 @@ impl StudioApp {
         self.shops_page.workspace()
     }
 
+    /// Shared trainer sheet state for persistence.
+    pub fn trainer_workspace(&self) -> SharedTrainerWorkspace {
+        self.trainers_page.workspace()
+    }
+
     /// Scan shops when the Item Wiki is activated, preserving the current wiki
     /// book and all of its unsaved edits. The manual page button remains
     /// available and uses the same underlying scan operation.
@@ -3282,6 +3534,15 @@ impl StudioApp {
                 }
                 self.sheet_editor_page.ui(ui);
             }
+            PageId::Trainers => match selected_tab {
+                Some(TabId::Edit) => self.trainer_editor_page.ui(ui),
+                _ => {
+                    self.trainers_page.ui(ui);
+                    if self.trainers_page.take_edit_request() {
+                        self.navigation.select_tab(page, TabId::Edit);
+                    }
+                }
+            },
             PageId::Pokedex => {
                 self.pokedex_page
                     .ui_with_image_cache(ui, &mut self.image_cache);
@@ -3692,6 +3953,23 @@ fn team_content_equal(left: &TeamRecord, right: &TeamRecord) -> bool {
     left == right
 }
 
+fn trainer_content_equal(left: &TrainerRecord, right: &TrainerRecord) -> bool {
+    let mut left = left.clone().normalized();
+    let right = right.clone().normalized();
+    left.updated_at = right.updated_at;
+    left == right
+}
+
+fn trainer_records_equal(left: &[TrainerRecord], right: &[TrainerRecord]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|record| {
+            right
+                .iter()
+                .find(|candidate| candidate.id == record.id)
+                .is_some_and(|candidate| trainer_content_equal(candidate, record))
+        })
+}
+
 fn sheet_records_equal(left: &[SheetRecord], right: &[SheetRecord]) -> bool {
     left.len() == right.len()
         && left.iter().all(|record| {
@@ -3751,6 +4029,7 @@ fn section_key(page: PageId) -> Option<&'static str> {
         PageId::Sheets => Some("sheets"),
         PageId::Teams => Some("teams"),
         PageId::Shops => Some("shops"),
+        PageId::Trainers => Some("trainers"),
         PageId::Tools => Some("tools"),
         _ => None,
     }
@@ -3764,6 +4043,8 @@ fn tab_for_section_view(page: PageId, view: &str) -> Option<TabId> {
         (PageId::Teams, "card") => Some(TabId::Card),
         (PageId::Shops, "view") => Some(TabId::View),
         (PageId::Shops, "edit") => Some(TabId::Edit),
+        (PageId::Trainers, "view") => Some(TabId::View),
+        (PageId::Trainers, "edit") => Some(TabId::Edit),
         (PageId::Tools, "dice") => Some(TabId::Dice),
         (PageId::Tools, "types") => Some(TabId::TypeChart),
         (PageId::Tools, "analyzer") => Some(TabId::Analyzer),

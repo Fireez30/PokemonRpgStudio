@@ -2,7 +2,7 @@
 
 use super::StorageError;
 use super::common::{atomic_write, json_error, read_error};
-use crate::models::{SheetRecord, StoredRecord, TeamRecord, ZoneRecord, new_guid};
+use crate::models::{SheetRecord, StoredRecord, TeamRecord, TrainerRecord, ZoneRecord, new_guid};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::ffi::OsStr;
@@ -57,6 +57,7 @@ impl AppPaths {
             paths.sheets(),
             paths.teams(),
             paths.zones(),
+            paths.trainers(),
             paths.data(),
         ] {
             fs::create_dir_all(directory)?;
@@ -110,6 +111,10 @@ impl AppPaths {
 
     pub fn zones(&self) -> PathBuf {
         self.root.join("zones")
+    }
+
+    pub fn trainers(&self) -> PathBuf {
+        self.root.join("trainers")
     }
 
     pub fn whiteboard(&self) -> PathBuf {
@@ -378,6 +383,7 @@ pub struct UserLibrary {
     pub sheets: JsonRecordStore<SheetRecord>,
     pub teams: JsonRecordStore<TeamRecord>,
     pub zones: JsonRecordStore<ZoneRecord>,
+    pub trainers: JsonRecordStore<TrainerRecord>,
 }
 
 impl UserLibrary {
@@ -387,6 +393,7 @@ impl UserLibrary {
             sheets: JsonRecordStore::new(paths.sheets())?,
             teams: JsonRecordStore::new(paths.teams())?,
             zones: JsonRecordStore::new(paths.zones())?,
+            trainers: JsonRecordStore::new(paths.trainers())?,
             paths,
         })
     }

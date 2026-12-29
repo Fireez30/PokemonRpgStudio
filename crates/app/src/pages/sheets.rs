@@ -34,10 +34,18 @@ use pokemon_rpg_studio_core::storage::{
 use rand::Rng;
 
 use crate::services::{DEFAULT_DECODE_WIDTH, ImageTextureCache, copy_text};
-use crate::theme::{CARD_CORNER_RADIUS, SPACING_SM, context_palette};
+use crate::theme::{CARD_CORNER_RADIUS, SPACING_SM, context_palette, inner_scroll_max_height};
 use crate::widgets::{card, class_badge, type_badges};
 
 const MAX_ROLL_LOG_ENTRIES: usize = 60;
+/// Vertical space occupied by the shell heading, tabs, page status, and margins.
+const SHEETS_PAGE_HEIGHT_RESERVE: f32 = 220.0;
+const SHEETS_PAGE_MIN_BODY_HEIGHT: f32 = 360.0;
+const SHEETS_LIBRARY_MIN_HEIGHT: f32 = 240.0;
+const SHEETS_DETAIL_MIN_HEIGHT: f32 = 320.0;
+const SHEETS_LIST_MIN_HEIGHT: f32 = 120.0;
+const SHEETS_LIST_FOOTER_RESERVE: f32 = 28.0;
+const SHEETS_LIST_ROW_HEIGHT: f32 = 56.0;
 const SECTION_NOTES: &[(&str, &str)] = &[
     ("hp", "Notes on hit points, status, and injuries"),
     ("stats", "Notes on stats, combat stages, buffs, and debuffs"),
@@ -2696,24 +2704,32 @@ impl SheetsPage {
     /// Integration point for the shell-owned `StudioApp::image_cache`.
     pub fn ui_with_image_cache(&mut self, ui: &mut Ui, cache: &mut ImageTextureCache) {
         self.show_page_status(ui);
+        let body_top = ui.cursor().min.y;
+        let body_height =
+            inner_scroll_max_height(ui, SHEETS_PAGE_HEIGHT_RESERVE, SHEETS_PAGE_MIN_BODY_HEIGHT);
         if ui.available_width() < 780.0 {
-            self.show_library(ui, cache, 260.0);
+            // Keep both the list and the selected sheet visible on narrow
+            // windows, then give the detail pane whatever height remains.
+            let library_height = (body_height * 0.42).max(SHEETS_LIBRARY_MIN_HEIGHT);
+            self.show_library(ui, cache, library_height);
             ui.separator();
-            self.show_selected(ui, cache);
+            let used_height = ui.cursor().min.y - body_top;
+            let detail_height = (body_height - used_height).max(SHEETS_DETAIL_MIN_HEIGHT);
+            self.show_selected(ui, cache, detail_height);
         } else {
             ui.horizontal(|ui| {
-                let left_size = egui::vec2(290.0, 700.0);
+                let left_size = egui::vec2(290.0, body_height);
                 ui.allocate_ui_with_layout(
                     left_size,
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| self.show_library(ui, cache, 610.0),
+                    |ui| self.show_library(ui, cache, body_height),
                 );
                 ui.separator();
-                let right_size = ui.available_size();
+                let right_size = egui::vec2(ui.available_width(), body_height);
                 ui.allocate_ui_with_layout(
                     right_size,
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| self.show_selected(ui, cache),
+                    |ui| self.show_selected(ui, cache, body_height),
                 );
             });
         }
@@ -2750,6 +2766,7 @@ impl SheetsPage {
     }
 
     fn show_library(&mut self, ui: &mut Ui, cache: &mut ImageTextureCache, height: f32) {
+        let panel_top = ui.cursor().min.y;
         let items = self.filtered_sheets();
         let records = self.records();
         let selected_id = self.selected_id();
@@ -2833,11 +2850,16 @@ impl SheetsPage {
             }
         });
         ui.add_space(4.0);
+        let toolbar_height = ui.cursor().min.y - panel_top;
+        let list_height =
+            (height - toolbar_height - SHEETS_LIST_FOOTER_RESERVE).max(SHEETS_LIST_MIN_HEIGHT);
         let mut selection = None;
         egui::ScrollArea::vertical()
             .id_salt("saved_sheet_library_scroll")
-            .max_height(height)
-            .auto_shrink([false, true])
+            .max_height(list_height)
+            // Keep the scroll region itself at the allocated height even when
+            // only a few rows are present, so the panel uses the window.
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 if items.is_empty() {
                     ui.label(
@@ -2850,47 +2872,12 @@ impl SheetsPage {
                     );
                 }
                 for item in &items {
-                    ui.horizontal(|ui| {
-                        show_sheet_sprite(
-                            ui,
-                            cache,
-                            self.image_resolver.as_deref(),
-                            &species_name(&item.record),
-                            40.0,
-                        );
-                        let active = selected_id.as_deref() == Some(item.id());
-                        let response = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "{}\n{}",
-                                    item.nickname(),
-                                    item.subtitle()
-                                ))
-                                .strong(),
-                            )
-                            .selectable(false)
-                            .truncate(),
-                        );
-                        let response = response.interact(egui::Sense::click());
-                        if response.clicked() {
-                            selection = Some(item.id().to_owned());
-                        }
-                        if active {
-                            ui.label(egui::RichText::new("●").small());
-                        }
-                        if item.has_issues() {
-                            let colors = context_palette(ui.ctx());
-                            ui.label(egui::RichText::new("⚠").color(
-                                if item.issues.is_incorrect() {
-                                    colors.error
-                                } else {
-                                    colors.warning
-                                },
-                            ))
-                            .on_hover_text(item.issues.all().join("\n"));
-                        }
-                    });
-                    ui.separator();
+                    let active = selected_id.as_deref() == Some(item.id());
+                    let response =
+                        sheet_list_row(ui, cache, self.image_resolver.as_deref(), item, active);
+                    if response.clicked() {
+                        selection = Some(item.id().to_owned());
+                    }
                 }
             });
         if let Some(id) = selection {
@@ -2909,34 +2896,44 @@ impl SheetsPage {
 }
 
 impl SheetsPage {
-    fn show_selected(&mut self, ui: &mut Ui, cache: &mut ImageTextureCache) {
+    fn show_selected(&mut self, ui: &mut Ui, cache: &mut ImageTextureCache, height: f32) {
         let selected_id = self.selected_id();
         let detail = selected_id
             .as_deref()
             .and_then(|id| self.read_workspace(|workspace| SheetDetail::load(workspace, id)));
         let Some(detail) = detail else {
-            card(ui, |ui| {
-                ui.label(egui::RichText::new("Pokémon sheets").heading().strong());
-                ui.add_space(SPACING_SM);
-                ui.add(egui::Label::new(
-                    "Pick a saved sheet to track HP, injuries, stats, moves, skills, and rolls. Create and change sheet identity in the Sheet Editor. List/play changes are handed to the shell's automatic persistence flush.",
-                ).wrap());
-                ui.add_space(SPACING_SM);
-                if ui.button("+ Create a new sheet").clicked() {
-                    self.request_new_sheet();
-                    self.set_status(
-                        "New-sheet request queued for the editor; no file was created.",
-                        false,
-                    );
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("selected_sheet_empty_scroll")
+                .max_height(height)
+                // As in the populated detail branch, retain the allocated
+                // height even though this small card needs much less. A plain
+                // allocate_ui_with_layout would propagate only the card height
+                // and leave the rest of the window unused.
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    card(ui, |ui| {
+                        ui.label(egui::RichText::new("Pokémon sheets").heading().strong());
+                        ui.add_space(SPACING_SM);
+                        ui.add(egui::Label::new(
+                            "Pick a saved sheet to track HP, injuries, stats, moves, skills, and rolls. Create and change sheet identity in the Sheet Editor. List/play changes are handed to the shell's automatic persistence flush.",
+                        ).wrap());
+                        ui.add_space(SPACING_SM);
+                        if ui.button("+ Create a new sheet").clicked() {
+                            self.request_new_sheet();
+                            self.set_status(
+                                "New-sheet request queued for the editor; no file was created.",
+                                false,
+                            );
+                        }
+                    });
+                });
             return;
         };
         let id = detail.record.id.clone();
         egui::ScrollArea::vertical()
             .id_salt("selected_sheet_play_scroll")
-            .max_height(700.0)
-            .auto_shrink([false, true])
+            .max_height(height)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut export = None;
                 ui.horizontal_wrapped(|ui| {
@@ -4302,6 +4299,101 @@ fn show_section_note(
     }
 }
 
+/// One saved-sheet row with a click target covering the entire entry.
+///
+/// The row rectangle is reserved up front and clipped to a uniform height, so
+/// the sprite, two-line label, warning icon, and blank background all share the
+/// same click target without overlapping adjacent rows.
+fn sheet_list_row(
+    ui: &mut Ui,
+    cache: &mut ImageTextureCache,
+    resolver: Option<&ImageResolver>,
+    item: &SheetListItem,
+    active: bool,
+) -> egui::Response {
+    let row_rect = egui::Rect::from_min_size(
+        ui.next_widget_position(),
+        egui::vec2(ui.available_width(), SHEETS_LIST_ROW_HEIGHT),
+    );
+    ui.advance_cursor_after_rect(row_rect);
+
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .scope_id(egui::Id::unique(("saved_sheet_list_row", item.id())))
+            .max_rect(row_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    row_ui.shrink_clip_rect(row_rect);
+
+    let colors = context_palette(row_ui.ctx());
+    if active || row_ui.rect_contains_pointer(row_rect) {
+        let fill = if active {
+            colors.selection
+        } else {
+            colors.surface_alt
+        };
+        row_ui
+            .painter()
+            .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+    }
+
+    row_ui.horizontal(|ui| {
+        show_sheet_sprite(ui, cache, resolver, &species_name(&item.record), 40.0);
+        ui.vertical(|ui| {
+            // `Label::truncate()` limits the whole widget to one text row, so
+            // a single "nickname\nsubtitle" label would lose the subtitle.
+            // Elide each line independently within the space left by the
+            // sprite and the trailing status icons.
+            ui.add(
+                egui::Label::new(egui::RichText::new(item.nickname()).strong())
+                    .selectable(false)
+                    .truncate(),
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(item.subtitle()).small().weak())
+                    .selectable(false)
+                    .truncate(),
+            );
+        });
+        if active {
+            ui.label(egui::RichText::new("●").small());
+        }
+        if item.has_issues() {
+            let colors = context_palette(ui.ctx());
+            ui.label(
+                egui::RichText::new("⚠").color(if item.issues.is_incorrect() {
+                    colors.error
+                } else {
+                    colors.warning
+                }),
+            );
+        }
+    });
+
+    // Paint the separator inside the reserved row rather than adding a widget
+    // whose style-dependent height would make rows overlap or drift.
+    let stroke = row_ui.visuals().widgets.noninteractive.bg_stroke;
+    row_ui
+        .painter()
+        .hline(row_rect.x_range(), row_rect.bottom() - stroke.width, stroke);
+
+    // Register the row after its contents so it is the topmost click target.
+    // Otherwise an image or label can intercept the press and leave the blank
+    // row clickable while its visible sprite and text are not.
+    let row_response = row_ui
+        .interact(
+            row_rect,
+            row_ui.scope_id().with("open"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if item.has_issues() {
+        row_response.on_hover_text(item.issues.all().join("\n"))
+    } else {
+        row_response
+    }
+}
+
 fn show_sheet_sprite(
     ui: &mut Ui,
     cache: &mut ImageTextureCache,
@@ -4930,6 +5022,151 @@ mod tests {
         workspace.update_record("a", |record| record.state.gender.clear());
         assert!(workspace.export_markdown("a").is_err());
         assert!(workspace.export_json("a").is_ok());
+    }
+
+    #[test]
+    fn sheet_row_opens_on_a_single_click_anywhere() {
+        fn run_frame(
+            context: &egui::Context,
+            cache: &mut ImageTextureCache,
+            item: &SheetListItem,
+            frame: u64,
+            events: Vec<egui::Event>,
+        ) -> (egui::Rect, egui::Response) {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 200.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            input.time = Some(frame as f64 / 60.0);
+            input.events = events;
+            let mut result = None;
+            let output = context.run_ui(input, |ui| {
+                let bounds = egui::Rect::from_min_size(
+                    ui.next_widget_position(),
+                    egui::vec2(ui.available_width(), SHEETS_LIST_ROW_HEIGHT),
+                );
+                let response = sheet_list_row(ui, cache, None, item, false);
+                result = Some((bounds, response));
+            });
+            output.drop_without_applying_deltas();
+            result.expect("sheet row response")
+        }
+
+        let context = egui::Context::default();
+        let mut cache = ImageTextureCache::new();
+        let game_data = data();
+        let item = SheetListItem::new(record("a", "A", "pikachu", 10.0), &game_data);
+        let (bounds, response) = run_frame(&context, &mut cache, &item, 1, Vec::new());
+        assert_eq!(response.rect, bounds, "the click target is the full row");
+
+        // The old label is on the left. This point is deliberately in the
+        // blank right side of the entry, including its background.
+        let click = egui::pos2(bounds.right() - 12.0, bounds.center().y);
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_, response) = run_frame(
+            &context,
+            &mut cache,
+            &item,
+            2,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        assert!(!response.clicked());
+        let (_, response) = run_frame(&context, &mut cache, &item, 3, vec![pointer_button(true)]);
+        assert!(!response.clicked(), "a press alone is not a click");
+        let (_, response) = run_frame(&context, &mut cache, &item, 4, vec![pointer_button(false)]);
+        assert!(
+            response.clicked(),
+            "one primary click anywhere in the row should open the sheet"
+        );
+        assert!(!response.double_clicked());
+
+        // Exercise the actual children as well as the blank background. Each
+        // region gets a fresh context so no press/click state leaks into the
+        // next assertion.
+        for (region, offset) in [
+            ("sprite", egui::vec2(25.0, 28.0)),
+            ("nickname", egui::vec2(82.0, 18.0)),
+            ("subtitle", egui::vec2(82.0, 36.0)),
+        ] {
+            let context = egui::Context::default();
+            let mut cache = ImageTextureCache::new();
+            let click = bounds.min + offset;
+            let pointer_button = |pressed| egui::Event::PointerButton {
+                pos: click,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            run_frame(&context, &mut cache, &item, 1, Vec::new());
+            run_frame(
+                &context,
+                &mut cache,
+                &item,
+                2,
+                vec![egui::Event::PointerMoved(click)],
+            );
+            run_frame(&context, &mut cache, &item, 3, vec![pointer_button(true)]);
+            let (_, response) =
+                run_frame(&context, &mut cache, &item, 4, vec![pointer_button(false)]);
+            assert!(
+                response.clicked(),
+                "one primary click on the {region} should open the sheet"
+            );
+            assert!(!response.double_clicked(), "{region} click is single");
+        }
+    }
+
+    fn measured_page_height(width: f32, height: f32, selected: bool) -> f32 {
+        let shared = SheetLibraryWorkspace::new_shared();
+        let mut list = SheetsPage::with_workspace(shared);
+        list.set_data(data());
+        list.set_records(vec![
+            record("a", "A", "pikachu", 10.0),
+            record("b", "B", "eevee", 20.0),
+        ]);
+        if selected {
+            list.set_selection(Some("a"));
+        }
+        let context = egui::Context::default();
+        let mut measured = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = context.run_ui(input, |ui| {
+                let scroll = egui::ScrollArea::vertical().show(ui, |ui| list.ui(ui));
+                measured = scroll.content_size.y;
+            });
+            output.drop_without_applying_deltas();
+        }
+        measured
+    }
+
+    #[test]
+    fn sheets_page_uses_additional_window_height() {
+        for selected in [false, true] {
+            for width in [520.0, 1_400.0] {
+                let short = measured_page_height(width, 800.0, selected);
+                let tall = measured_page_height(width, 1_200.0, selected);
+                let gained = tall - short;
+                assert!(
+                    (gained - 400.0).abs() < 2.0,
+                    "the page should consume the full 400 pt height increase at width {width}, selected={selected}: short={short}, tall={tall}, gained={gained}"
+                );
+            }
+        }
     }
 
     #[test]

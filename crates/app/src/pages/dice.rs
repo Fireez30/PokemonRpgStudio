@@ -9,6 +9,10 @@ use eframe::egui::{
 };
 use pokemon_rpg_studio_core::rules::{
     CardRollSettings, CardRollTier, Dice, DiceExpressionResult, EncounterRuleResult,
+    capture::{
+        CAPTURE_AC, CaptureAttemptResult, CaptureEvolution, CaptureRateInput, CaptureRollInput,
+        CaptureVariant, roll_capture_attempt as roll_capture_attempt_rule,
+    },
 };
 use rand::Rng;
 
@@ -59,6 +63,13 @@ pub struct RollTierGroup {
     pub rolls: Vec<RollBadge>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureExample {
+    Pikachu,
+    Caterpie,
+    Hydreigon,
+}
+
 /// Owned state and UI for all tools on the original Dice page.
 #[derive(Clone, Debug)]
 pub struct DicePage {
@@ -71,6 +82,10 @@ pub struct DicePage {
     encounter_rule: Option<EncounterRuleResult>,
     capture_accuracy: Option<i32>,
     capture_rate: Option<i32>,
+    capture_mechanic_rate: CaptureRateInput,
+    capture_mechanic_throw: CaptureRollInput,
+    capture_mechanic_attempt: Option<CaptureAttemptResult>,
+    capture_mechanic_error: Option<String>,
 
     shiny_number: i32,
     shiny_dexnav: i32,
@@ -95,6 +110,10 @@ impl Default for DicePage {
             encounter_rule: None,
             capture_accuracy: None,
             capture_rate: None,
+            capture_mechanic_rate: CaptureRateInput::default(),
+            capture_mechanic_throw: CaptureRollInput::default(),
+            capture_mechanic_attempt: None,
+            capture_mechanic_error: None,
             shiny_number: 1,
             shiny_dexnav: 0,
             shiny_count: 1,
@@ -184,6 +203,29 @@ impl DicePage {
         self.capture_rate
     }
 
+    pub fn capture_mechanic_rate_input(&self) -> &CaptureRateInput {
+        &self.capture_mechanic_rate
+    }
+
+    pub fn capture_mechanic_roll_input(&self) -> &CaptureRollInput {
+        &self.capture_mechanic_throw
+    }
+
+    pub fn capture_mechanic_attempt(&self) -> Option<&CaptureAttemptResult> {
+        self.capture_mechanic_attempt.as_ref()
+    }
+
+    pub fn capture_mechanic_error(&self) -> Option<&str> {
+        self.capture_mechanic_error.as_deref()
+    }
+
+    pub fn set_capture_mechanic_inputs(&mut self, rate: CaptureRateInput, throw: CaptureRollInput) {
+        self.capture_mechanic_rate = rate;
+        self.capture_mechanic_throw = throw;
+        self.capture_mechanic_attempt = None;
+        self.capture_mechanic_error = None;
+    }
+
     pub fn shiny_count(&self) -> i32 {
         self.shiny_count
     }
@@ -247,6 +289,30 @@ impl DicePage {
     fn roll_capture_with_rng<R: Rng + ?Sized>(&mut self, rng: &mut R) {
         self.capture_accuracy = Some(Dice::roll(20, rng));
         self.capture_rate = Some(Dice::roll(100, rng));
+    }
+
+    /// Roll the complete page-214 accuracy and capture sequence using the
+    /// current calculator inputs.
+    pub fn roll_capture_attempt(&mut self) {
+        let mut rng = rand::thread_rng();
+        self.roll_capture_attempt_with_rng(&mut rng);
+    }
+
+    fn roll_capture_attempt_with_rng<R: Rng + ?Sized>(&mut self, rng: &mut R) {
+        match roll_capture_attempt_rule(
+            &self.capture_mechanic_rate,
+            &self.capture_mechanic_throw,
+            rng,
+        ) {
+            Ok(attempt) => {
+                self.capture_mechanic_attempt = Some(attempt);
+                self.capture_mechanic_error = None;
+            }
+            Err(error) => {
+                self.capture_mechanic_attempt = None;
+                self.capture_mechanic_error = Some(error.to_string());
+            }
+        }
     }
 
     pub fn roll_expression(&mut self) {
@@ -354,6 +420,8 @@ impl DicePage {
 
         self.show_encounter_and_capture(ui);
         ui.add_space(SPACING_MD);
+        self.show_capture_mechanic(ui);
+        ui.add_space(SPACING_MD);
         self.show_expression(ui);
         ui.add_space(SPACING_MD);
         self.show_shiny(ui);
@@ -412,7 +480,12 @@ impl DicePage {
 
     fn show_capture_card(&mut self, ui: &mut Ui) {
         section(ui, "Capture rolls", |ui| {
-            ui.label(RichText::new("Capture accuracy (d20) and capture rate (d100).").weak());
+            ui.label(
+                RichText::new(
+                    "Basic accuracy (d20) and capture (d100) dice. Use the full p. 214 calculator below for rates and outcomes.",
+                )
+                .weak(),
+            );
             ui.add_space(SPACING_SM);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Capture accuracy");
@@ -423,7 +496,7 @@ impl DicePage {
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("Capture rate");
+                ui.label("Capture d100");
                 ui.label(
                     RichText::new(roll_text(self.capture_rate, 100))
                         .size(22.0)
@@ -434,6 +507,126 @@ impl DicePage {
                 self.roll_capture();
             }
         });
+    }
+
+    fn show_capture_mechanic(&mut self, ui: &mut Ui) {
+        section(ui, "Capture mechanic — PTU p. 214", |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "Throw a Poké Ball as an AC 6 Status Attack Roll, then roll under the Pokémon's Capture Rate. A miss lands harmlessly and makes no capture roll.",
+                    )
+                    .weak(),
+                )
+                .wrap(),
+            );
+            ui.add_space(SPACING_SM);
+
+            if ui.available_width() >= 900.0 {
+                ui.columns(2, |columns| {
+                    show_capture_rate_inputs(&mut columns[0], &mut self.capture_mechanic_rate);
+                    show_capture_throw_inputs(&mut columns[1], &mut self.capture_mechanic_throw);
+                });
+            } else {
+                show_capture_rate_inputs(ui, &mut self.capture_mechanic_rate);
+                ui.add_space(SPACING_MD);
+                show_capture_throw_inputs(ui, &mut self.capture_mechanic_throw);
+            }
+
+            ui.add_space(SPACING_SM);
+            let mut roll_requested = false;
+            let mut example = None;
+            let can_roll = self.capture_mechanic_rate.capture_rate().is_ok();
+            ui.horizontal_wrapped(|ui| {
+                roll_requested = ui
+                    .add_enabled(can_roll, egui::Button::new("Roll capture attempt"))
+                    .clicked();
+                ui.separator();
+                ui.label(RichText::new("Published examples:").small().weak());
+                if ui.small_button("Pikachu (70)").clicked() {
+                    example = Some(CaptureExample::Pikachu);
+                }
+                if ui.small_button("Caterpie (45)").clicked() {
+                    example = Some(CaptureExample::Caterpie);
+                }
+                if ui.small_button("Hydreigon (−15)").clicked() {
+                    example = Some(CaptureExample::Hydreigon);
+                }
+            });
+            if let Some(example) = example {
+                self.load_capture_example(example);
+            }
+            if roll_requested {
+                self.roll_capture_attempt();
+            }
+
+            ui.add_space(SPACING_SM);
+            show_capture_rate_result(ui, &self.capture_mechanic_rate);
+            if let Some(error) = self.capture_mechanic_error.as_deref() {
+                ui.add_space(SPACING_SM);
+                let colors = context_palette(ui.ctx());
+                ui.add(Label::new(RichText::new(error).color(colors.error).strong()).wrap());
+            }
+            if self.capture_attempt_is_stale() {
+                ui.add_space(SPACING_SM);
+                let colors = context_palette(ui.ctx());
+                ui.label(
+                    RichText::new(
+                        "Inputs changed since this attempt; roll again for an updated result.",
+                    )
+                    .color(colors.warning)
+                    .strong(),
+                );
+            } else if let Some(attempt) = self.capture_mechanic_attempt.as_ref() {
+                show_capture_attempt_result(ui, attempt);
+            }
+        });
+    }
+
+    fn load_capture_example(&mut self, example: CaptureExample) {
+        self.capture_mechanic_rate = match example {
+            CaptureExample::Pikachu => CaptureRateInput {
+                pokemon_level: 10,
+                current_hp: 70,
+                max_hp: 100,
+                evolution: CaptureEvolution::One,
+                volatile_conditions: 1,
+                ..CaptureRateInput::default()
+            },
+            CaptureExample::Caterpie => CaptureRateInput {
+                pokemon_level: 30,
+                current_hp: 40,
+                max_hp: 100,
+                evolution: CaptureEvolution::TwoOrMore,
+                variant: CaptureVariant::Shiny,
+                injuries: 1,
+                ..CaptureRateInput::default()
+            },
+            CaptureExample::Hydreigon => CaptureRateInput {
+                pokemon_level: 80,
+                current_hp: 1,
+                max_hp: 100,
+                evolution: CaptureEvolution::Final,
+                persistent_conditions: 2,
+                injuries: 1,
+                ..CaptureRateInput::default()
+            },
+        };
+        self.capture_mechanic_attempt = None;
+        self.capture_mechanic_error = None;
+    }
+
+    fn capture_attempt_is_stale(&self) -> bool {
+        let Some(attempt) = self.capture_mechanic_attempt.as_ref() else {
+            return false;
+        };
+        if attempt.throw_input != self.capture_mechanic_throw {
+            return true;
+        }
+        match self.capture_mechanic_rate.capture_rate() {
+            Ok(rate) => rate != attempt.rate,
+            Err(_) => true,
+        }
     }
 
     fn show_expression(&mut self, ui: &mut Ui) {
@@ -587,6 +780,211 @@ impl DicePage {
                 ],
             );
         });
+    }
+}
+
+fn show_capture_rate_inputs(ui: &mut Ui, input: &mut CaptureRateInput) {
+    ui.label(RichText::new("Pokémon and capture rate").strong());
+    ui.horizontal_wrapped(|ui| {
+        labeled_drag_value(ui, "Level", &mut input.pokemon_level, 1, 100, 96.0);
+        labeled_drag_value(ui, "Current HP", &mut input.current_hp, 0, 9_999, 110.0);
+        labeled_drag_value(ui, "Max HP", &mut input.max_hp, 1, 9_999, 110.0);
+    });
+    if input.max_hp > 0 {
+        let percentage = input.current_hp as f32 * 100.0 / input.max_hp as f32;
+        ui.label(
+            RichText::new(format!("Current HP: {percentage:.1}%"))
+                .small()
+                .weak(),
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Evolutions remaining");
+        egui::ComboBox::from_id_salt("capture_mechanic_evolution")
+            .selected_text(input.evolution.label())
+            .show_ui(ui, |ui| {
+                for evolution in CaptureEvolution::ALL {
+                    ui.selectable_value(&mut input.evolution, evolution, evolution.label());
+                }
+            });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Variant");
+        for variant in CaptureVariant::ALL {
+            ui.radio_value(&mut input.variant, variant, variant.label());
+        }
+        ui.checkbox(&mut input.legendary, "Legendary (−30)");
+    });
+    ui.horizontal_wrapped(|ui| {
+        labeled_drag_value(
+            ui,
+            "Persistent",
+            &mut input.persistent_conditions,
+            0,
+            99,
+            100.0,
+        );
+        labeled_drag_value(ui, "Volatile", &mut input.volatile_conditions, 0, 99, 100.0);
+        labeled_drag_value(ui, "Injuries", &mut input.injuries, 0, 99, 100.0);
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut input.stuck, "Stuck (+10)");
+        ui.checkbox(&mut input.slow, "Slow (+5)");
+        labeled_drag_value(
+            ui,
+            "GM/custom rate",
+            &mut input.custom_modifier,
+            -100,
+            100,
+            130.0,
+        );
+    });
+    ui.add(
+        Label::new(
+            RichText::new(
+                "Persistent examples: Burned or Poisoned (+10 each). Volatile example: Confused (+5 each). Stuck and Slow are additional; do not count them again as volatile.",
+            )
+            .small()
+            .weak(),
+        )
+        .wrap(),
+    );
+}
+
+fn show_capture_throw_inputs(ui: &mut Ui, input: &mut CaptureRollInput) {
+    ui.label(RichText::new("Trainer, throw, and capture roll").strong());
+    ui.horizontal_wrapped(|ui| {
+        labeled_drag_value(ui, "Trainer level", &mut input.trainer_level, 1, 100, 120.0);
+        labeled_drag_value(
+            ui,
+            "Athletics rank",
+            &mut input.athletics_rank,
+            0,
+            64,
+            120.0,
+        );
+    });
+    labeled_drag_value(
+        ui,
+        "Equipment/Feature modifier (subtracted)",
+        &mut input.equipment_feature_modifier,
+        -100,
+        100,
+        180.0,
+    );
+    ui.label(
+        RichText::new(format!(
+            "Accuracy d20 vs AC {CAPTURE_AC} · Throw range: 4 + {} = {}",
+            input.athletics_rank,
+            input.throw_range()
+        ))
+        .small()
+        .strong(),
+    );
+    ui.add(
+        Label::new(
+            RichText::new(
+                "On a hit, roll d100 and subtract trainer level and the equipment/Feature modifier. Natural 20 accuracy applies −10 to the capture roll. A modified roll at or under the rate captures; a natural 100 always captures.",
+            )
+            .small()
+            .weak(),
+        )
+        .wrap(),
+    );
+}
+
+fn show_capture_rate_result(ui: &mut Ui, input: &CaptureRateInput) {
+    match input.capture_rate() {
+        Ok(rate) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Capture rate").strong());
+                ui.label(RichText::new(rate.total.to_string()).size(24.0).strong());
+            });
+            ui.add(
+                Label::new(
+                    RichText::new(rate.formula())
+                        .family(FontFamily::Monospace)
+                        .small(),
+                )
+                .wrap(),
+            );
+        }
+        Err(error) => {
+            let colors = context_palette(ui.ctx());
+            ui.add(Label::new(RichText::new(error.to_string()).color(colors.error)).wrap());
+        }
+    }
+}
+
+fn show_capture_attempt_result(ui: &mut Ui, attempt: &CaptureAttemptResult) {
+    let colors = context_palette(ui.ctx());
+    ui.add_space(SPACING_SM);
+    ui.separator();
+    ui.add_space(SPACING_SM);
+
+    let outcome_color = match attempt.outcome {
+        pokemon_rpg_studio_core::rules::capture::CaptureOutcome::Captured => colors.success,
+        pokemon_rpg_studio_core::rules::capture::CaptureOutcome::Failed => colors.warning,
+        pokemon_rpg_studio_core::rules::capture::CaptureOutcome::Missed => colors.muted,
+    };
+    ui.label(
+        RichText::new(attempt.outcome.label())
+            .size(20.0)
+            .strong()
+            .color(outcome_color),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Accuracy d20 = {} vs AC {CAPTURE_AC}",
+                attempt.accuracy_roll
+            ))
+            .strong(),
+        );
+        ui.label(if attempt.accuracy_hit { "Hit" } else { "Miss" });
+        ui.label(
+            RichText::new(format!("Throw range: {}", attempt.throw_range))
+                .small()
+                .weak(),
+        );
+    });
+
+    if attempt.accuracy_hit {
+        if let Some(formula) = attempt.capture_roll_formula() {
+            ui.add(Label::new(RichText::new(formula).family(FontFamily::Monospace).small()).wrap());
+        }
+        if let (Some(raw), Some(modified)) = (attempt.capture_roll, attempt.modified_capture_roll) {
+            ui.label(format!(
+                "Modified roll {modified} vs Capture Rate {}",
+                attempt.rate.total
+            ));
+            if raw == 100 {
+                ui.label(
+                    RichText::new(
+                        "Natural 100 — automatic capture, regardless of the modified total.",
+                    )
+                    .color(colors.success)
+                    .strong(),
+                );
+            }
+        }
+        if attempt.natural_20_modifier != 0 {
+            ui.label(
+                RichText::new("Natural 20 accuracy: −10 capture-roll modifier applied.")
+                    .small()
+                    .weak(),
+            );
+        }
+    } else {
+        ui.add(
+            Label::new(
+                RichText::new(
+                    "The Poké Ball lands harmlessly behind the target; no capture d100 is rolled.",
+                )
+                .weak(),
+            )
+            .wrap(),
+        );
     }
 }
 
@@ -805,6 +1203,52 @@ mod tests {
     }
 
     #[test]
+    fn capture_mechanic_presets_attempts_and_stale_state_are_owned() {
+        let mut page = DicePage::new();
+        for (example, expected) in [
+            (CaptureExample::Pikachu, 70),
+            (CaptureExample::Caterpie, 45),
+            (CaptureExample::Hydreigon, -15),
+        ] {
+            page.load_capture_example(example);
+            assert_eq!(
+                page.capture_mechanic_rate
+                    .capture_rate()
+                    .expect("example rate")
+                    .total,
+                expected
+            );
+            assert!(page.capture_mechanic_attempt().is_none());
+        }
+
+        page.load_capture_example(CaptureExample::Pikachu);
+        let mut rng = StdRng::seed_from_u64(23);
+        page.roll_capture_attempt_with_rng(&mut rng);
+        assert_eq!(page.capture_mechanic_error(), None);
+        let attempt = page.capture_mechanic_attempt().expect("capture attempt");
+        assert_eq!(attempt.rate.total, 70);
+        assert!((1..=20).contains(&attempt.accuracy_roll));
+        assert_eq!(attempt.accuracy_hit, attempt.capture_roll.is_some());
+        assert!(!page.capture_attempt_is_stale());
+
+        page.capture_mechanic_rate.custom_modifier = 1;
+        assert!(page.capture_attempt_is_stale());
+        let rate = page.capture_mechanic_rate.clone();
+        let throw = page.capture_mechanic_throw.clone();
+        page.set_capture_mechanic_inputs(rate, throw);
+        assert!(page.capture_mechanic_attempt().is_none());
+        assert!(!page.capture_attempt_is_stale());
+
+        page.capture_mechanic_rate.current_hp = 0;
+        page.roll_capture_attempt_with_rng(&mut rng);
+        assert!(page.capture_mechanic_attempt().is_none());
+        assert!(
+            page.capture_mechanic_error()
+                .is_some_and(|error| error.contains("0 HP"))
+        );
+    }
+
+    #[test]
     fn shiny_and_special_card_batches_keep_sorted_classified_results() {
         let mut page = DicePage::new();
         let mut rng = StdRng::seed_from_u64(7);
@@ -860,6 +1304,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(19);
         page.roll_encounter_with_rng(&mut rng);
         page.roll_capture_with_rng(&mut rng);
+        page.load_capture_example(CaptureExample::Pikachu);
+        page.roll_capture_attempt_with_rng(&mut rng);
         page.roll_expression_with_rng(&mut rng);
         page.set_shiny_count(3);
         page.roll_shiny_with_rng(&mut rng);
@@ -867,9 +1313,11 @@ mod tests {
         page.set_caught_is_platine(true);
         page.roll_cards_with_rng(&mut rng);
 
-        egui::__run_test_ui(|ui| {
-            ui.set_max_width(1000.0);
-            page.ui(ui);
-        });
+        for width in [520.0, 1_000.0] {
+            egui::__run_test_ui(|ui| {
+                ui.set_max_width(width);
+                page.ui(ui);
+            });
+        }
     }
 }

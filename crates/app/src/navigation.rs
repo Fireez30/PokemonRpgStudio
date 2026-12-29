@@ -60,6 +60,7 @@ impl LayoutMode {
 pub enum PageId {
     Sheets,
     SheetEditor,
+    Trainers,
     Pokedex,
     Moves,
     Abilities,
@@ -73,9 +74,10 @@ pub enum PageId {
 
 impl PageId {
     /// All destinations in display order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Sheets,
         Self::SheetEditor,
+        Self::Trainers,
         Self::Pokedex,
         Self::Moves,
         Self::Abilities,
@@ -173,6 +175,16 @@ const SHOP_TABS: &[TabDefinition] = &[
         title: "Edit",
     },
 ];
+const TRAINER_TABS: &[TabDefinition] = &[
+    TabDefinition {
+        id: TabId::View,
+        title: "View",
+    },
+    TabDefinition {
+        id: TabId::Edit,
+        title: "Edit",
+    },
+];
 const TOOL_TABS: &[TabDefinition] = &[
     TabDefinition {
         id: TabId::Dice,
@@ -210,6 +222,13 @@ pub const PAGE_DEFINITIONS: &[PageDefinition] = &[
         icon: "✎",
         description: "Edit the selected character sheet",
         tabs: &[],
+    },
+    PageDefinition {
+        id: PageId::Trainers,
+        title: "Trainers",
+        icon: "♙",
+        description: "Create, view, and edit trainer sheets",
+        tabs: TRAINER_TABS,
     },
     PageDefinition {
         id: PageId::Pokedex,
@@ -390,6 +409,7 @@ mod tests {
         assert_eq!(titles(PageId::Sheets), ["List", "Database"]);
         assert_eq!(titles(PageId::Teams), ["Manager", "Card"]);
         assert_eq!(titles(PageId::Shops), ["View", "Edit"]);
+        assert_eq!(titles(PageId::Trainers), ["View", "Edit"]);
         assert_eq!(
             titles(PageId::Tools),
             ["Dice", "Type Chart", "Analyzer", "Whiteboard"]
